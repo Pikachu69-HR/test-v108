@@ -36,8 +36,10 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -89,6 +91,7 @@ fun HomeScreen(
     onToggleWakeSleep: () -> Unit,
     onSelectLanguage: (BrainLanguage) -> Unit,
     onSubmitCommand: (String) -> Unit,
+    onTestHinataVoice: () -> Unit,
     onRequestMicPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onNavigateTab: (Int) -> Unit,
@@ -98,17 +101,17 @@ fun HomeScreen(
     val isAlive = serviceStatus.isRunning || brain.mode != AssistantMode.SLEEP
     var commandInput by remember { mutableStateOf("") }
 
-    val quickChips = remember(config.wakeName, config.brainLanguage) {
-        val wake = config.wakeName
+    val quickChips = remember(config.wakeName) {
+        val wake = config.wakeName.replaceFirstChar { it.uppercase() }
         listOf(
-            "Hey $wake",
-            "অরা, ব্যাটারি বলো",
+            wake,
+            "Read screen",
+            "Kemon acho",
             "Open WhatsApp",
             "হোয়াটসঅ্যাপ খোলো",
-            "Lock phone",
-            "ফোন লক করো",
-            "Time",
-            "ঘুমাও"
+            "Phone lock koro",
+            "ব্যাটারি",
+            "Ghumao"
         )
     }
 
@@ -119,7 +122,7 @@ fun HomeScreen(
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // 1. Hero Alive Aura Card
+        // 1. Hero Alive Meo Companion Card
         item {
             ClayCard(
                 accentGlow = character.accentColor,
@@ -152,30 +155,43 @@ fun HomeScreen(
                                     style = MaterialTheme.typography.headlineMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
+                                val badgeText = when {
+                                    serviceStatus.isSpeaking -> "SPEAKING"
+                                    serviceStatus.isRunning && brain.mode == AssistantMode.SLEEP -> "SLEEP LISTEN"
+                                    serviceStatus.isRunning -> "AWAKE"
+                                    else -> "OFFLINE"
+                                }
+                                val badgeColor = when {
+                                    serviceStatus.isSpeaking -> character.accentColor
+                                    serviceStatus.isRunning -> ClaySuccess
+                                    else -> character.accentColor
+                                }
                                 ClayPillBadge(
-                                    text = if (serviceStatus.isRunning) "ALIVE" else "STANDBY",
-                                    accentColor = if (serviceStatus.isRunning) ClaySuccess else character.accentColor
+                                    text = badgeText,
+                                    accentColor = badgeColor
                                 )
                             }
                             Text(
-                                text = "${character.title} • ${brain.mode.labelEn}",
+                                text = "${character.title} • ${config.voiceProfile.displayName}",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = brain.statusBanner,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 2,
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
 
-                    // Mic RMS level animation when listening
-                    AnimatedVisibility(visible = serviceStatus.isRunning) {
+                    // Live Mic / Speaking status bar
+                    AnimatedVisibility(visible = serviceStatus.isRunning || serviceStatus.isSpeaking) {
                         val animatedLevel by animateFloatAsState(
-                            targetValue = serviceStatus.micLevel.coerceIn(0.06f, 1f),
+                            targetValue = if (serviceStatus.isSpeaking) 0.72f else serviceStatus.micLevel.coerceIn(0.06f, 1f),
                             animationSpec = spring(),
                             label = "mic_rms"
                         )
@@ -187,22 +203,25 @@ fun HomeScreen(
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.weight(1f)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.GraphicEq,
-                                        contentDescription = "Microphone activity",
+                                        imageVector = if (serviceStatus.isSpeaking) Icons.Rounded.VolumeUp else Icons.Rounded.GraphicEq,
+                                        contentDescription = "Microphone or voice status",
                                         tint = character.accentColor,
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
-                                        text = if (serviceStatus.partialTranscript.isNotEmpty()) {
-                                            "Heard: \"${serviceStatus.partialTranscript}\""
-                                        } else {
-                                            "Offline Brain Listening (${serviceStatus.activeLocaleTag})"
+                                        text = when {
+                                            serviceStatus.isSpeaking -> "Hinata voice speaking..."
+                                            serviceStatus.lastError != null -> serviceStatus.lastError
+                                            serviceStatus.partialTranscript.isNotEmpty() -> "Heard: \"${serviceStatus.partialTranscript}\""
+                                            brain.mode == AssistantMode.SLEEP -> "Sleeping • Listening for '${config.wakeName}' (${serviceStatus.activeLocaleTag})"
+                                            else -> "Awake • Listening for commands (${serviceStatus.activeLocaleTag})"
                                         },
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = if (serviceStatus.lastError != null) ClayWarning else MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -238,7 +257,7 @@ fun HomeScreen(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = if (serviceStatus.isRunning) "Stop Aura" else "Start Aura",
+                                text = if (serviceStatus.isRunning) "Stop Engine" else "Start Engine",
                                 style = MaterialTheme.typography.labelLarge
                             )
                         }
@@ -247,14 +266,52 @@ fun HomeScreen(
                             onClick = onToggleWakeSleep,
                             containerColor = MaterialTheme.colorScheme.primary,
                             modifier = Modifier
-                                .weight(0.85f)
+                                .weight(0.95f)
                                 .testTag("wake_sleep_toggle_button")
                         ) {
+                            Icon(
+                                imageVector = Icons.Rounded.RecordVoiceOver,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(5.dp))
                             Text(
-                                text = if (brain.mode == AssistantMode.SLEEP) "Wake Overlay" else "Sleep",
+                                text = if (brain.mode == AssistantMode.SLEEP) "Wake Meo" else "Sleep",
                                 style = MaterialTheme.typography.labelLarge
                             )
                         }
+                    }
+
+                    // Quick Hinata Greeting Test button
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(character.softSurfaceColor.copy(alpha = 0.65f))
+                            .clickable(onClick = onTestHinataVoice)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.VolumeUp, contentDescription = null, tint = character.accentColor, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "Hear Hinata greeting: \"Kemon achen Master? Ami Meo...\"",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFF231D3A),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = "Play",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = character.accentColor
+                        )
                     }
                 }
             }
@@ -279,7 +336,7 @@ fun HomeScreen(
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = "100% on-device Bangla & English voice command engine",
+                                text = "Understands English, Bangla & Banglish commands + screen text",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -292,11 +349,7 @@ fun HomeScreen(
                     ) {
                         BrainLanguage.entries.forEach { lang ->
                             val selected = config.brainLanguage == lang
-                            val bg = if (selected) {
-                                character.accentColor
-                            } else {
-                                LocalClayPalette.current.surface
-                            }
+                            val bg = if (selected) character.accentColor else LocalClayPalette.current.surface
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
@@ -346,15 +399,19 @@ fun HomeScreen(
                     ReadinessRow(
                         icon = Icons.Rounded.Mic,
                         title = "Microphone Access",
-                        subtitle = if (permissions.hasMic) "Ready for offline voice & voiceprint" else "Tap to grant microphone permission",
+                        subtitle = if (permissions.hasMic) "Ready • Listens in Sleep mode for '${config.wakeName}'" else "Tap to grant microphone permission",
                         isReady = permissions.hasMic,
                         onClick = onRequestMicPermission,
                         testTag = "readiness_mic"
                     )
                     ReadinessRow(
                         icon = Icons.Rounded.AccessibilityNew,
-                        title = "Accessibility Overlay & Controls",
-                        subtitle = if (permissions.isAccessibilityEnabled) "Connected • Claymorphic overlay active" else "Enable Meo in Accessibility Settings",
+                        title = "Transparent Overlay & Text Reader",
+                        subtitle = if (permissions.isAccessibilityEnabled) {
+                            "Connected • Opacity ${(config.overlayOpacity * 100).toInt()}%"
+                        } else {
+                            "Enable Meo in Accessibility Settings"
+                        },
                         isReady = permissions.isAccessibilityEnabled,
                         onClick = onOpenAccessibilitySettings,
                         testTag = "readiness_accessibility"
@@ -377,7 +434,7 @@ fun HomeScreen(
                         subtitle = if (config.controlledApps.isNotEmpty()) {
                             config.controlledApps.take(3).joinToString(", ") { it.displayName }
                         } else {
-                            "Import or choose which APKs Aura controls"
+                            "Import or choose which APKs Meo controls"
                         },
                         isReady = config.controlledApps.isNotEmpty(),
                         onClick = { onNavigateTab(2) },
@@ -387,7 +444,7 @@ fun HomeScreen(
             }
         }
 
-        // 4. Local AI Brain Live Console (Bangla & English Command Tester)
+        // 4. Local AI Brain Live Console (Bangla & English + Screen Text)
         item {
             ClayCard(accentGlow = character.accentColor) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -406,7 +463,7 @@ fun HomeScreen(
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = "Test Bangla (বাংলা) or English voice phrases instantly",
+                                text = "Say or type commands in Bangla, Banglish, or English",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -445,7 +502,7 @@ fun HomeScreen(
                         OutlinedTextField(
                             value = commandInput,
                             onValueChange = { commandInput = it },
-                            placeholder = { Text("Type command (e.g. 'হোয়াটসঅ্যাপ খোলো' or 'open chrome')") },
+                            placeholder = { Text("Type 'Meo', 'read screen', 'হোয়াটসঅ্যাপ খোলো'...") },
                             singleLine = true,
                             shape = RoundedCornerShape(20.dp),
                             colors = OutlinedTextFieldDefaults.colors(
@@ -585,7 +642,7 @@ private fun BrainHistoryCard(entry: BrainLogEntry, accentColor: Color) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                text = "Aura: ${entry.responseText}",
+                text = "Meo: ${entry.responseText}",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurface
             )

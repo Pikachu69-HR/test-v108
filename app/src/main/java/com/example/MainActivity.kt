@@ -377,6 +377,7 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
                                 onToggleWakeSleep = viewModel::triggerManualWakeOrSleep,
                                 onSelectLanguage = viewModel::setBrainLanguage,
                                 onSubmitCommand = viewModel::submitTextCommand,
+                                onTestHinataVoice = { viewModel.testVoiceProfile(config.voiceProfile) },
                                 onRequestMicPermission = requestMicOnly,
                                 onOpenAccessibilitySettings = openAccessibility,
                                 onNavigateTab = { selectedTab = it }
@@ -385,8 +386,13 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
                             1 -> CharacterOverlayScreen(
                                 config = config,
                                 onSelectCharacter = viewModel::selectCharacter,
+                                onSelectVoiceProfile = viewModel::selectVoiceProfile,
+                                onToggleVoiceReply = viewModel::setVoiceReplyEnabled,
+                                onTestVoiceProfile = viewModel::testVoiceProfile,
                                 onSaveWakeName = viewModel::updateWakeName,
                                 onToggleOverlayWhileSleeping = viewModel::setOverlayWhileSleeping,
+                                onOverlayOpacityChange = viewModel::setOverlayOpacity,
+                                onToggleOverlayClickThrough = viewModel::setOverlayClickThrough,
                                 onOpenAccessibilitySettings = openAccessibility
                             )
 

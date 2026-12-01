@@ -9,6 +9,7 @@ import com.example.brain.LocalAiBrain
 import com.example.data.AssistantMode
 import com.example.data.AuraPreferencesRepository
 import com.example.data.ControlledAppInfo
+import com.example.data.VoiceProfile
 import com.example.security.AudioVoiceprintEngine
 import com.example.security.DeviceSecurityManager
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -18,8 +19,9 @@ import kotlinx.coroutines.flow.asStateFlow
 data class VoiceServiceStatus(
     val isRunning: Boolean = false,
     val isListening: Boolean = false,
+    val isSpeaking: Boolean = false,
     val micLevel: Float = 0f,
-    val activeLocaleTag: String = "en-US",
+    val activeLocaleTag: String = "en-IN",
     val partialTranscript: String = "",
     val lastVoiceMatchScore: Float? = null,
     val recognizerAvailable: Boolean = true,
@@ -33,6 +35,7 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
     val appControlManager: AppControlManager = AppControlManager(appContext)
     val voiceprintEngine: AudioVoiceprintEngine = AudioVoiceprintEngine(appContext)
     val securityManager: DeviceSecurityManager = DeviceSecurityManager(appContext)
+    val speakerEngine: VoiceSpeakerEngine = VoiceSpeakerEngine(appContext)
 
     val brain: LocalAiBrain = LocalAiBrain(
         appContext = appContext,
@@ -45,7 +48,14 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
     private val _pendingPasswordUnlockEvent = MutableStateFlow<ControlledAppInfo?>(null)
     val pendingPasswordUnlockEvent: StateFlow<ControlledAppInfo?> = _pendingPasswordUnlockEvent.asStateFlow()
 
+    var onTtsSpeechStateChanged: ((speaking: Boolean) -> Unit)? = null
+
     init {
+        speakerEngine.onSpeechLifecycleChanged = { speaking ->
+            updateServiceStatus { it.copy(isSpeaking = speaking) }
+            onTtsSpeechStateChanged?.invoke(speaking)
+        }
+
         brain.actionBridge = object : BrainActionBridge {
             override fun showOverlay(message: String, mode: AssistantMode) {
                 val config = repository.configFlow.value
@@ -54,7 +64,9 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
                     wakeName = config.wakeName,
                     message = message,
                     mode = mode,
-                    keepVisibleWhenSleeping = config.showOverlayWhileSleeping
+                    keepVisibleWhenSleeping = config.showOverlayWhileSleeping,
+                    opacity = config.overlayOpacity,
+                    clickThrough = config.overlayClickThrough
                 )
             }
 
@@ -64,12 +76,21 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
                     AutomationService.instance?.updateOverlay(
                         character = config.selectedCharacter,
                         wakeName = config.wakeName,
-                        message = "Sleeping • Say '${config.wakeName}'",
+                        message = "Sleeping • Call '${config.wakeName}'",
                         mode = AssistantMode.SLEEP,
-                        keepVisibleWhenSleeping = true
+                        keepVisibleWhenSleeping = true,
+                        opacity = config.overlayOpacity,
+                        clickThrough = config.overlayClickThrough
                     )
                 } else {
                     AutomationService.instance?.hideOverlay()
+                }
+            }
+
+            override fun speak(message: String) {
+                val config = repository.configFlow.value
+                if (config.voiceReplyEnabled) {
+                    speakerEngine.speak(message, config.voiceProfile)
                 }
             }
 
@@ -98,10 +119,20 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
                 return AutomationService.instance?.clickSend() ?: false
             }
 
+            override fun extractVisibleScreenText(): String {
+                return AutomationService.instance?.extractScreenSummary().orEmpty()
+            }
+
             override fun requestPhonePasswordForApp(app: ControlledAppInfo) {
                 _pendingPasswordUnlockEvent.value = app
             }
         }
+    }
+
+    fun testVoiceProfile(profile: VoiceProfile) {
+        val wakePretty = repository.configFlow.value.wakeName.replaceFirstChar { it.uppercase() }
+        val sampleText = "Kemon achen Master? Ami $wakePretty, ami ready apnar command manar jonno."
+        speakerEngine.speak(sampleText, profile)
     }
 
     fun clearPendingPasswordPrompt() {
@@ -122,8 +153,9 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
     }
 
     fun stopVoiceService() {
+        speakerEngine.stop()
         appContext.stopService(Intent(appContext, VoiceService::class.java))
-        updateServiceStatus { it.copy(isRunning = false, isListening = false, micLevel = 0f) }
+        updateServiceStatus { it.copy(isRunning = false, isListening = false, isSpeaking = false, micLevel = 0f) }
     }
 
     fun refreshOverlayAppearance() {
@@ -135,7 +167,9 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
                 wakeName = config.wakeName,
                 message = snap.statusBanner,
                 mode = snap.mode,
-                keepVisibleWhenSleeping = config.showOverlayWhileSleeping
+                keepVisibleWhenSleeping = config.showOverlayWhileSleeping,
+                opacity = config.overlayOpacity,
+                clickThrough = config.overlayClickThrough
             )
         } else {
             AutomationService.instance?.hideOverlay()

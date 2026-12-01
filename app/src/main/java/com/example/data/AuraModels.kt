@@ -18,7 +18,7 @@ enum class AuraCharacter(
     @DrawableRes val avatarRes: Int,
     val accentColor: Color,
     val softSurfaceColor: Color,
-    val overlayBgArgb: Int,
+    val overlayBgRgb: Int,
     val overlayAccentArgb: Int
 ) {
     SAKURA(
@@ -29,18 +29,18 @@ enum class AuraCharacter(
         avatarRes = R.drawable.img_aura_char_1,
         accentColor = AuraSakuraAccent,
         softSurfaceColor = AuraSakuraSoft,
-        overlayBgArgb = 0xF5FFF1F6.toInt(),
+        overlayBgRgb = 0xFFF1F6,
         overlayAccentArgb = 0xFFFF6E9F.toInt()
     ),
     SKY(
         id = 2,
-        title = "Aura Sky",
+        title = "Hinata Sky",
         subtitle = "Starlight Pastel Hoodie",
-        styleTag = "Choice 2 • Periwinkle",
+        styleTag = "Choice 2 • Hinata Lavender",
         avatarRes = R.drawable.img_aura_char_2,
         accentColor = AuraSkyAccent,
         softSurfaceColor = AuraSkySoft,
-        overlayBgArgb = 0xF5EEF4FF.toInt(),
+        overlayBgRgb = 0xEEF4FF,
         overlayAccentArgb = 0xFF5D8BFF.toInt()
     ),
     MINT(
@@ -51,12 +51,46 @@ enum class AuraCharacter(
         avatarRes = R.drawable.img_aura_char_3,
         accentColor = AuraMintAccent,
         softSurfaceColor = AuraMintSoft,
-        overlayBgArgb = 0xF5ECFCF6.toInt(),
+        overlayBgRgb = 0xECFCF6,
         overlayAccentArgb = 0xFF32C492.toInt()
     );
 
     companion object {
         fun fromId(id: Int): AuraCharacter = entries.firstOrNull { it.id == id } ?: SAKURA
+    }
+}
+
+enum class VoiceProfile(
+    val id: String,
+    val displayName: String,
+    val description: String,
+    val pitch: Float,
+    val speechRate: Float
+) {
+    HINATA(
+        id = "hinata",
+        displayName = "Hinata (Naruto Anime Girl)",
+        description = "Soft, polite & sweet gentle anime-girl voice",
+        pitch = 1.34f,
+        speechRate = 0.94f
+    ),
+    SAKURA(
+        id = "sakura",
+        displayName = "Sakura (Warm Sweet)",
+        description = "Warm cheerful companion voice",
+        pitch = 1.20f,
+        speechRate = 0.98f
+    ),
+    CRYSTAL(
+        id = "crystal",
+        displayName = "Crystal (Clear AI)",
+        description = "Crisp, bright, energetic assistant tone",
+        pitch = 1.10f,
+        speechRate = 1.04f
+    );
+
+    companion object {
+        fun fromId(id: String?): VoiceProfile = entries.firstOrNull { it.id == id } ?: HINATA
     }
 }
 
@@ -70,7 +104,7 @@ enum class BrainLanguage(
         code = "bn-en",
         displayName = "Bangla + English",
         nativeLabel = "বাংলা + English",
-        speechLocaleTag = "bn-BD"
+        speechLocaleTag = "en-IN"
     ),
     ENGLISH(
         code = "en-US",
@@ -120,8 +154,10 @@ data class BrainLogEntry(
 )
 
 data class AuraConfig(
-    val wakeName: String = "aura",
-    val selectedCharacter: AuraCharacter = AuraCharacter.SAKURA,
+    val wakeName: String = "meo",
+    val selectedCharacter: AuraCharacter = AuraCharacter.SKY,
+    val voiceProfile: VoiceProfile = VoiceProfile.HINATA,
+    val voiceReplyEnabled: Boolean = true,
     val brainLanguage: BrainLanguage = BrainLanguage.BILINGUAL,
     val controlledApps: List<ControlledAppInfo> = emptyList(),
     val voiceprint: FloatArray? = null,
@@ -129,7 +165,10 @@ data class AuraConfig(
     val requireOwnerVoice: Boolean = true,
     val requirePhonePasswordForSecurity: Boolean = true,
     val appPinHash: String? = null,
-    val showOverlayWhileSleeping: Boolean = false,
+    val showOverlayWhileSleeping: Boolean = true,
+    val overlayOpacity: Float = 0.76f,
+    val overlayClickThrough: Boolean = false,
+    val preferOfflineSpeechPack: Boolean = false,
     val autoStartService: Boolean = false
 ) {
     override fun equals(other: Any?): Boolean {
@@ -137,6 +176,8 @@ data class AuraConfig(
         if (other !is AuraConfig) return false
         return wakeName == other.wakeName &&
             selectedCharacter == other.selectedCharacter &&
+            voiceProfile == other.voiceProfile &&
+            voiceReplyEnabled == other.voiceReplyEnabled &&
             brainLanguage == other.brainLanguage &&
             controlledApps == other.controlledApps &&
             (voiceprint contentEquals other.voiceprint) &&
@@ -145,12 +186,17 @@ data class AuraConfig(
             requirePhonePasswordForSecurity == other.requirePhonePasswordForSecurity &&
             appPinHash == other.appPinHash &&
             showOverlayWhileSleeping == other.showOverlayWhileSleeping &&
+            overlayOpacity == other.overlayOpacity &&
+            overlayClickThrough == other.overlayClickThrough &&
+            preferOfflineSpeechPack == other.preferOfflineSpeechPack &&
             autoStartService == other.autoStartService
     }
 
     override fun hashCode(): Int {
         var result = wakeName.hashCode()
         result = 31 * result + selectedCharacter.hashCode()
+        result = 31 * result + voiceProfile.hashCode()
+        result = 31 * result + voiceReplyEnabled.hashCode()
         result = 31 * result + brainLanguage.hashCode()
         result = 31 * result + controlledApps.hashCode()
         result = 31 * result + (voiceprint?.contentHashCode() ?: 0)
@@ -159,6 +205,9 @@ data class AuraConfig(
         result = 31 * result + requirePhonePasswordForSecurity.hashCode()
         result = 31 * result + (appPinHash?.hashCode() ?: 0)
         result = 31 * result + showOverlayWhileSleeping.hashCode()
+        result = 31 * result + overlayOpacity.hashCode()
+        result = 31 * result + overlayClickThrough.hashCode()
+        result = 31 * result + preferOfflineSpeechPack.hashCode()
         result = 31 * result + autoStartService.hashCode()
         return result
     }

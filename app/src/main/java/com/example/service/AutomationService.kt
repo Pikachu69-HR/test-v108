@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.animation.ObjectAnimator
 import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Color
@@ -16,6 +17,7 @@ import android.os.Build
 import android.os.Bundle
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
@@ -35,11 +37,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
- * Accessibility service & Floating Claymorphic Cute Anime Girl Overlay.
- * Handles screen locking, launching allowed APKs, smooth typing, Send clicking,
- * and displaying the selected claymorphic anime companion (Choice 1..3).
+ * Accessibility service & Transparent Claymorphic Anime Girl Floating Overlay.
+ * Supports smooth dragging, tap-to-wake/sleep, configurable glass transparency,
+ * screen text understanding, screen lock, APK launching, and smooth typing.
  */
 class AutomationService : AccessibilityService() {
 
@@ -52,9 +55,11 @@ class AutomationService : AccessibilityService() {
     private var typingJob: Job? = null
 
     private lateinit var windowManager: WindowManager
+    private var overlayParams: WindowManager.LayoutParams? = null
     private var rootOverlay: LinearLayout? = null
     private var avatarView: ImageView? = null
     private var glowRingView: View? = null
+    private var textColumnView: LinearLayout? = null
     private var titleTextView: TextView? = null
     private var statusTextView: TextView? = null
     private var pulseAnimator: ObjectAnimator? = null
@@ -64,7 +69,7 @@ class AutomationService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        buildClaymorphicOverlay()
+        buildTransparentClayOverlay()
 
         val coordinator = AuraRuntimeCoordinator.getInstance(applicationContext)
         coordinator.updateServiceStatus { it.copy(accessibilityConnected = true) }
@@ -73,27 +78,28 @@ class AutomationService : AccessibilityService() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun buildClaymorphicOverlay() {
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildTransparentClayOverlay() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(16), dp(10))
-            elevation = dp(14).toFloat()
+            setPadding(dp(10), dp(8), dp(14), dp(8))
+            elevation = dp(12).toFloat()
             visibility = View.GONE
         }
 
         val avatarFrame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply {
-                marginEnd = dp(10)
+            layoutParams = LinearLayout.LayoutParams(dp(52), dp(52)).apply {
+                marginEnd = dp(8)
             }
         }
 
         val ring = View(this).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(56), dp(56), Gravity.CENTER)
+            layoutParams = FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER)
         }
 
         val avatar = ImageView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(46), dp(46), Gravity.CENTER)
+            layoutParams = FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER)
             scaleType = ImageView.ScaleType.CENTER_CROP
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
@@ -115,17 +121,17 @@ class AutomationService : AccessibilityService() {
         }
 
         val titleView = TextView(this).apply {
-            textSize = 13f
+            textSize = 12.5f
             setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(0xFF231D3A.toInt())
+            setTextColor(0xFF1F1936.toInt())
             maxLines = 1
         }
 
         val statusView = TextView(this).apply {
-            textSize = 12f
-            setTextColor(0xFF564D75.toInt())
-            maxWidth = dp(200)
-            maxLines = 2
+            textSize = 11.5f
+            setTextColor(0xFF3E355B.toInt())
+            maxWidth = dp(210)
+            maxLines = 3
             ellipsize = TextUtils.TruncateAt.END
         }
 
@@ -139,19 +145,65 @@ class AutomationService : AccessibilityService() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
             x = dp(14)
-            y = dp(52)
+            y = dp(56)
+        }
+
+        // Smooth drag & tap-to-wake/sleep
+        var startX = 0
+        var startY = 0
+        var touchStartX = 0f
+        var touchStartY = 0f
+        var moved = false
+
+        container.setOnTouchListener { _, event ->
+            val lp = overlayParams ?: return@setOnTouchListener false
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = lp.x
+                    startY = lp.y
+                    touchStartX = event.rawX
+                    touchStartY = event.rawY
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (touchStartX - event.rawX).toInt()
+                    val dy = (event.rawY - touchStartY).toInt()
+                    if (abs(dx) > 8 || abs(dy) > 8) moved = true
+                    lp.x = (startX + dx).coerceAtLeast(0)
+                    lp.y = (startY + dy).coerceAtLeast(0)
+                    runCatching { windowManager.updateViewLayout(container, lp) }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        val coordinator = AuraRuntimeCoordinator.getInstance(applicationContext)
+                        serviceScope.launch {
+                            if (coordinator.brain.snapshot.value.mode == AssistantMode.SLEEP) {
+                                coordinator.brain.wakeManually()
+                            } else {
+                                coordinator.brain.sleepManually()
+                            }
+                        }
+                    }
+                    true
+                }
+                else -> false
+            }
         }
 
         runCatching {
             windowManager.addView(container, params)
+            overlayParams = params
             rootOverlay = container
             avatarView = avatar
             glowRingView = ring
+            textColumnView = textColumn
             titleTextView = titleView
             statusTextView = statusView
         }
@@ -162,7 +214,9 @@ class AutomationService : AccessibilityService() {
         wakeName: String,
         message: String,
         mode: AssistantMode,
-        keepVisibleWhenSleeping: Boolean
+        keepVisibleWhenSleeping: Boolean,
+        opacity: Float = 0.76f,
+        clickThrough: Boolean = false
     ) {
         serviceScope.launch {
             val container = rootOverlay ?: return@launch
@@ -177,13 +231,33 @@ class AutomationService : AccessibilityService() {
                 currentCharId = character.id
             }
 
+            val lp = overlayParams
+            if (lp != null) {
+                val targetFlags = if (clickThrough) {
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                } else {
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                }
+                if (lp.flags != targetFlags) {
+                    lp.flags = targetFlags
+                    runCatching { windowManager.updateViewLayout(container, lp) }
+                }
+            }
+
+            // Transparent frosted-clay look controlled by opacity
+            val bgAlpha = (opacity.coerceIn(0.30f, 0.96f) * 255).toInt()
+            val rgb = character.overlayBgRgb
+            val transparentBgColor = Color.argb(bgAlpha, Color.red(rgb), Color.green(rgb), Color.blue(rgb))
+            val borderAlpha = ((opacity + 0.15f).coerceIn(0.45f, 0.98f) * 255).toInt()
+
             val clayBg = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(28).toFloat()
-                setColor(character.overlayBgArgb)
-                setStroke(dp(2), Color.WHITE)
+                setColor(transparentBgColor)
+                setStroke(dp(2), Color.argb(borderAlpha, 255, 255, 255))
             }
             container.background = clayBg
+            container.alpha = if (mode == AssistantMode.SLEEP) 0.85f else 1f
 
             val ringDrawable = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
@@ -193,9 +267,14 @@ class AutomationService : AccessibilityService() {
             glowRingView?.background = ringDrawable
 
             val niceName = wakeName.replaceFirstChar { it.uppercase() }
-            titleTextView?.text = "$niceName • ${mode.labelEn}"
-            titleTextView?.setTextColor(0xFF231D3A.toInt())
-            statusTextView?.text = message
+            if (mode == AssistantMode.SLEEP) {
+                titleTextView?.text = "$niceName • Listening"
+                statusTextView?.text = "Sleeping (tap or call '$niceName')"
+            } else {
+                titleTextView?.text = "$niceName • ${mode.labelEn}"
+                statusTextView?.text = message
+            }
+            textColumnView?.visibility = View.VISIBLE
 
             container.visibility = View.VISIBLE
             ensurePulseAnimation(isAlive = mode != AssistantMode.SLEEP)
@@ -212,21 +291,47 @@ class AutomationService : AccessibilityService() {
     private fun ensurePulseAnimation(isAlive: Boolean) {
         val ring = glowRingView ?: return
         if (pulseAnimator == null) {
-            val sx = PropertyValuesHolder.ofFloat(View.SCALE_X, 0.94f, 1.09f)
-            val sy = PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.94f, 1.09f)
-            val alpha = PropertyValuesHolder.ofFloat(View.ALPHA, 0.45f, 1f)
+            val sx = PropertyValuesHolder.ofFloat(View.SCALE_X, 0.94f, 1.10f)
+            val sy = PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.94f, 1.10f)
+            val alpha = PropertyValuesHolder.ofFloat(View.ALPHA, 0.42f, 1f)
             pulseAnimator = ObjectAnimator.ofPropertyValuesHolder(ring, sx, sy, alpha).apply {
-                duration = 1100L
+                duration = 1000L
                 repeatCount = ValueAnimator.INFINITE
                 repeatMode = ValueAnimator.REVERSE
                 interpolator = AccelerateDecelerateInterpolator()
             }
         }
-        pulseAnimator?.duration = if (isAlive) 950L else 2200L
+        pulseAnimator?.duration = if (isAlive) 850L else 2400L
         if (pulseAnimator?.isStarted != true) {
             pulseAnimator?.start()
         } else if (pulseAnimator?.isPaused == true) {
             pulseAnimator?.resume()
+        }
+    }
+
+    fun extractScreenSummary(): String {
+        val root = rootInActiveWindow ?: return ""
+        val collected = LinkedHashSet<String>()
+        collectNodeText(root, collected, maxItems = 20)
+        return collected.joinToString(". ").take(500)
+    }
+
+    private fun collectNodeText(
+        node: AccessibilityNodeInfo?,
+        out: MutableSet<String>,
+        maxItems: Int
+    ) {
+        if (node == null || out.size >= maxItems) return
+        val txt = node.text?.toString()?.trim()
+        val desc = node.contentDescription?.toString()?.trim()
+        if (!txt.isNullOrEmpty() && txt.length >= 2) {
+            out.add(txt)
+        } else if (!desc.isNullOrEmpty() && desc.length >= 2) {
+            out.add(desc)
+        }
+        for (i in 0 until node.childCount) {
+            if (out.size >= maxItems) break
+            collectNodeText(node.getChild(i), out, maxItems)
         }
     }
 
@@ -276,7 +381,6 @@ class AutomationService : AccessibilityService() {
                 return@launch
             }
 
-            // Smooth fast typing via Coroutines
             val step = if (text.length > 40) 3 else 1
             var i = step
             while (i <= text.length) {

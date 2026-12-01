@@ -29,6 +29,8 @@ class AuraPreferencesRepository private constructor(private val appContext: Cont
     private object Keys {
         val WAKE_NAME = stringPreferencesKey("wake_name")
         val CHARACTER_ID = intPreferencesKey("character_id")
+        val VOICE_PROFILE = stringPreferencesKey("voice_profile")
+        val VOICE_REPLY_ENABLED = booleanPreferencesKey("voice_reply_enabled")
         val BRAIN_LANGUAGE = stringPreferencesKey("brain_language")
         val CONTROLLED_APPS_JSON = stringPreferencesKey("controlled_apps_json")
         val VOICEPRINT_CSV = stringPreferencesKey("voiceprint_csv")
@@ -37,14 +39,19 @@ class AuraPreferencesRepository private constructor(private val appContext: Cont
         val REQUIRE_PHONE_PASSWORD = booleanPreferencesKey("require_phone_password")
         val APP_PIN_HASH = stringPreferencesKey("app_pin_hash")
         val OVERLAY_WHILE_SLEEPING = booleanPreferencesKey("overlay_while_sleeping")
+        val OVERLAY_OPACITY = floatPreferencesKey("overlay_opacity")
+        val OVERLAY_CLICK_THROUGH = booleanPreferencesKey("overlay_click_through")
+        val PREFER_OFFLINE_SPEECH = booleanPreferencesKey("prefer_offline_speech")
         val AUTO_START_SERVICE = booleanPreferencesKey("auto_start_service")
     }
 
     val configFlow: StateFlow<AuraConfig> = appContext.auraDataStore.data
         .map { prefs ->
             AuraConfig(
-                wakeName = prefs[Keys.WAKE_NAME]?.ifBlank { "aura" } ?: "aura",
-                selectedCharacter = AuraCharacter.fromId(prefs[Keys.CHARACTER_ID] ?: 1),
+                wakeName = prefs[Keys.WAKE_NAME]?.ifBlank { "meo" } ?: "meo",
+                selectedCharacter = AuraCharacter.fromId(prefs[Keys.CHARACTER_ID] ?: 2),
+                voiceProfile = VoiceProfile.fromId(prefs[Keys.VOICE_PROFILE]),
+                voiceReplyEnabled = prefs[Keys.VOICE_REPLY_ENABLED] ?: true,
                 brainLanguage = BrainLanguage.fromCode(prefs[Keys.BRAIN_LANGUAGE]),
                 controlledApps = parseAppsJson(prefs[Keys.CONTROLLED_APPS_JSON]),
                 voiceprint = parseVoiceprint(prefs[Keys.VOICEPRINT_CSV]),
@@ -52,7 +59,10 @@ class AuraPreferencesRepository private constructor(private val appContext: Cont
                 requireOwnerVoice = prefs[Keys.REQUIRE_OWNER_VOICE] ?: true,
                 requirePhonePasswordForSecurity = prefs[Keys.REQUIRE_PHONE_PASSWORD] ?: true,
                 appPinHash = prefs[Keys.APP_PIN_HASH],
-                showOverlayWhileSleeping = prefs[Keys.OVERLAY_WHILE_SLEEPING] ?: false,
+                showOverlayWhileSleeping = prefs[Keys.OVERLAY_WHILE_SLEEPING] ?: true,
+                overlayOpacity = prefs[Keys.OVERLAY_OPACITY] ?: 0.76f,
+                overlayClickThrough = prefs[Keys.OVERLAY_CLICK_THROUGH] ?: false,
+                preferOfflineSpeechPack = prefs[Keys.PREFER_OFFLINE_SPEECH] ?: false,
                 autoStartService = prefs[Keys.AUTO_START_SERVICE] ?: false
             )
         }
@@ -63,12 +73,20 @@ class AuraPreferencesRepository private constructor(private val appContext: Cont
         )
 
     suspend fun setWakeName(name: String) = withContext(Dispatchers.IO) {
-        val clean = name.trim().lowercase().ifEmpty { "aura" }
+        val clean = name.trim().lowercase().ifEmpty { "meo" }
         appContext.auraDataStore.edit { it[Keys.WAKE_NAME] = clean }
     }
 
     suspend fun setCharacter(character: AuraCharacter) = withContext(Dispatchers.IO) {
         appContext.auraDataStore.edit { it[Keys.CHARACTER_ID] = character.id }
+    }
+
+    suspend fun setVoiceProfile(profile: VoiceProfile) = withContext(Dispatchers.IO) {
+        appContext.auraDataStore.edit { it[Keys.VOICE_PROFILE] = profile.id }
+    }
+
+    suspend fun setVoiceReplyEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
+        appContext.auraDataStore.edit { it[Keys.VOICE_REPLY_ENABLED] = enabled }
     }
 
     suspend fun setBrainLanguage(language: BrainLanguage) = withContext(Dispatchers.IO) {
@@ -121,6 +139,18 @@ class AuraPreferencesRepository private constructor(private val appContext: Cont
 
     suspend fun setOverlayWhileSleeping(enabled: Boolean) = withContext(Dispatchers.IO) {
         appContext.auraDataStore.edit { it[Keys.OVERLAY_WHILE_SLEEPING] = enabled }
+    }
+
+    suspend fun setOverlayOpacity(opacity: Float) = withContext(Dispatchers.IO) {
+        appContext.auraDataStore.edit { it[Keys.OVERLAY_OPACITY] = opacity.coerceIn(0.30f, 0.96f) }
+    }
+
+    suspend fun setOverlayClickThrough(enabled: Boolean) = withContext(Dispatchers.IO) {
+        appContext.auraDataStore.edit { it[Keys.OVERLAY_CLICK_THROUGH] = enabled }
+    }
+
+    suspend fun setPreferOfflineSpeechPack(enabled: Boolean) = withContext(Dispatchers.IO) {
+        appContext.auraDataStore.edit { it[Keys.PREFER_OFFLINE_SPEECH] = enabled }
     }
 
     suspend fun setAutoStartService(enabled: Boolean) = withContext(Dispatchers.IO) {

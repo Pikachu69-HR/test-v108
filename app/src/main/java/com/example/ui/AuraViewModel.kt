@@ -9,20 +9,20 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.apps.InstalledApkItem
 import com.example.brain.BrainSnapshot
+import com.example.data.AssistantMode
 import com.example.data.AuraCharacter
 import com.example.data.AuraConfig
 import com.example.data.BrainLanguage
 import com.example.data.ControlledAppInfo
+import com.example.data.VoiceProfile
 import com.example.security.AudioVoiceprintEngine
 import com.example.service.AuraRuntimeCoordinator
 import com.example.service.AutomationService
 import com.example.service.VoiceServiceStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 data class EnrollmentUiState(
@@ -123,11 +123,28 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectVoiceProfile(profile: VoiceProfile) {
+        viewModelScope.launch {
+            repository.setVoiceProfile(profile)
+        }
+    }
+
+    fun setVoiceReplyEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setVoiceReplyEnabled(enabled)
+            if (!enabled) coordinator.speakerEngine.stop()
+        }
+    }
+
+    fun testVoiceProfile(profile: VoiceProfile) {
+        coordinator.testVoiceProfile(profile)
+    }
+
     fun updateWakeName(name: String) {
         viewModelScope.launch {
             repository.setWakeName(name)
             coordinator.refreshOverlayAppearance()
-            _uiToastMessage.value = "Wake name saved as '${name.trim().lowercase().ifEmpty { "aura" }}'"
+            _uiToastMessage.value = "Wake name saved as '${name.trim().lowercase().ifEmpty { "meo" }}'"
         }
     }
 
@@ -147,9 +164,26 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setAutoStartService(enabled: Boolean) {
+    fun setOverlayOpacity(opacity: Float) {
         viewModelScope.launch {
-            repository.setAutoStartService(enabled)
+            repository.setOverlayOpacity(opacity)
+            coordinator.refreshOverlayAppearance()
+        }
+    }
+
+    fun setOverlayClickThrough(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setOverlayClickThrough(enabled)
+            coordinator.refreshOverlayAppearance()
+        }
+    }
+
+    fun setPreferOfflineSpeechPack(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setPreferOfflineSpeechPack(enabled)
+            if (serviceStatus.value.isRunning) {
+                coordinator.startVoiceService()
+            }
         }
     }
 
@@ -162,12 +196,13 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 return
             }
             coordinator.startVoiceService()
+            _uiToastMessage.value = "Engine started in Sleep mode. Say '${config.value.wakeName}' to wake!"
         }
     }
 
     fun triggerManualWakeOrSleep() {
         viewModelScope.launch {
-            if (brainSnapshot.value.mode == com.example.data.AssistantMode.SLEEP) {
+            if (brainSnapshot.value.mode == AssistantMode.SLEEP) {
                 coordinator.brain.wakeManually()
             } else {
                 coordinator.brain.sleepManually()
@@ -224,7 +259,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             val result = appControlManager.inspectApkFromUri(uri)
             result.onSuccess { imported ->
                 repository.upsertControlledApp(imported)
-                _uiToastMessage.value = "Imported ${imported.displayName} (${imported.packageName}) for Aura control."
+                _uiToastMessage.value = "Imported ${imported.displayName} (${imported.packageName}) for Meo control."
             }.onFailure { err ->
                 _uiToastMessage.value = "APK import failed: ${err.message}"
             }
@@ -236,7 +271,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val entry = appControlManager.buildManualAppEntry(packageName, displayName)
             repository.upsertControlledApp(entry)
-            _uiToastMessage.value = "Added ${entry.displayName} to Aura voice control."
+            _uiToastMessage.value = "Added ${entry.displayName} to Meo voice control."
         }
     }
 
@@ -324,7 +359,6 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        // Pause VoiceService while AudioRecord captures clean PCM sample
         val wasRunning = serviceStatus.value.isRunning
         if (wasRunning) coordinator.stopVoiceService()
 

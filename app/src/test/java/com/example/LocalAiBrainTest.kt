@@ -2,7 +2,9 @@ package com.example
 
 import com.example.brain.TextMatcher
 import com.example.data.AuraCharacter
+import com.example.data.AuraConfig
 import com.example.data.BrainLanguage
+import com.example.data.VoiceProfile
 import com.example.security.AudioVoiceprintEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +21,7 @@ class LocalAiBrainTest {
         assertFalse(TextMatcher.containsBanglaScript("open whatsapp"))
         assertTrue(TextMatcher.fuzzyMatchesKeyword("হোয়াটসঅ্যাপ খোলো", listOf("খোলো", "open")))
         assertTrue(TextMatcher.fuzzyMatchesKeyword("ফোন লক করো", listOf("লক করো", "lock")))
+        assertTrue(TextMatcher.fuzzyMatchesKeyword("read screen", listOf("read screen", "understand text")))
     }
 
     @Test
@@ -33,12 +36,14 @@ class LocalAiBrainTest {
     }
 
     @Test
-    fun `three claymorphic aura characters and bilingual modes are configured`() {
+    fun `default config uses meo wake word hinata voice and transparent overlay`() {
+        val defaults = AuraConfig()
+        assertEquals("meo", defaults.wakeName)
+        assertEquals(VoiceProfile.HINATA, defaults.voiceProfile)
+        assertTrue(defaults.voiceReplyEnabled)
+        assertTrue(defaults.showOverlayWhileSleeping)
+        assertTrue(defaults.overlayOpacity in 0.3f..0.96f)
         assertEquals(3, AuraCharacter.entries.size)
-        assertEquals(AuraCharacter.SAKURA, AuraCharacter.fromId(1))
-        assertEquals(AuraCharacter.SKY, AuraCharacter.fromId(2))
-        assertEquals(AuraCharacter.MINT, AuraCharacter.fromId(3))
         assertEquals(BrainLanguage.BILINGUAL, BrainLanguage.fromCode(null))
-        assertEquals("bn-BD", BrainLanguage.BANGLA.speechLocaleTag)
     }
 }

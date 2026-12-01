@@ -29,9 +29,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Always-ready Foreground Voice Service for Aura.
- * Uses Coroutines for asynchronous inactivity ticks, language toggling (Bangla & English),
- * and non-blocking LocalAiBrain execution.
+ * Always-on Foreground Voice Service for Meo (Aura).
+ * Starts in SLEEP mode and listens continuously for the owner's wake word.
+ * Fixes SpeechRecognizer busy/offline/partial-wake bugs and pauses mic cleanly during TTS playback.
  */
 class VoiceService : Service() {
 
@@ -46,30 +46,46 @@ class VoiceService : Service() {
     private var speechRecognizer: SpeechRecognizer? = null
     private var tickerJob: Job? = null
     private var restartJob: Job? = null
-    private var activeLocaleTag: String = "en-US"
+    private var activeLocaleTag: String = "en-IN"
     private var bilingualAlternator: Boolean = false
+    private var fallbackDisableOffline: Boolean = false
+    private var isPausedForTts: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
         coordinator = AuraRuntimeCoordinator.getInstance(applicationContext)
+        coordinator.onTtsSpeechStateChanged = { speaking ->
+            serviceScope.launch {
+                if (speaking) {
+                    isPausedForTts = true
+                    restartJob?.cancel()
+                    runCatching { speechRecognizer?.cancel() }
+                    coordinator.updateServiceStatus { it.copy(isListening = false, micLevel = 0f) }
+                } else if (isPausedForTts) {
+                    isPausedForTts = false
+                    scheduleListeningRestart(delayMs = 320L)
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_TOGGLE_LOCALE) {
-            activeLocaleTag = if (activeLocaleTag == "bn-BD") "en-US" else "bn-BD"
+            activeLocaleTag = if (activeLocaleTag == "bn-BD") "en-IN" else "bn-BD"
             coordinator.updateServiceStatus { it.copy(activeLocaleTag = activeLocaleTag) }
             updateNotification()
-            scheduleListeningRestart(delayMs = 150L)
+            scheduleListeningRestart(delayMs = 200L)
             return START_STICKY
         }
 
         startForegroundSafely()
 
         val config = coordinator.repository.configFlow.value
+        fallbackDisableOffline = !config.preferOfflineSpeechPack
         activeLocaleTag = when (config.brainLanguage) {
             BrainLanguage.BANGLA -> "bn-BD"
             BrainLanguage.ENGLISH -> "en-US"
-            BrainLanguage.BILINGUAL -> if (bilingualAlternator) "bn-BD" else "en-US"
+            BrainLanguage.BILINGUAL -> if (bilingualAlternator) "bn-BD" else "en-IN"
         }
 
         val hasMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -84,6 +100,11 @@ class VoiceService : Service() {
             )
         }
 
+        // Start engine in SLEEP mode while listening continuously
+        serviceScope.launch {
+            coordinator.brain.enterSleepListeningMode()
+        }
+
         if (tickerJob == null) {
             tickerJob = serviceScope.launch(Dispatchers.Default) {
                 while (isActive) {
@@ -93,14 +114,18 @@ class VoiceService : Service() {
             }
         }
 
-        if (hasMic && recognizerAvailable && speechRecognizer == null) {
-            initSpeechRecognizer()
-            startListeningCycle()
+        if (hasMic && recognizerAvailable) {
+            if (speechRecognizer == null) {
+                initSpeechRecognizer()
+            }
+            if (!isPausedForTts) {
+                scheduleListeningRestart(delayMs = 150L)
+            }
         } else if (hasMic && !recognizerAvailable) {
             coordinator.updateServiceStatus {
                 it.copy(
                     isListening = false,
-                    lastError = "System speech service unavailable on this device; use Voiceprint & In-App Command Console."
+                    lastError = "Android Speech Recognition service missing; use Voiceprint & In-App Console."
                 )
             }
         }
@@ -152,12 +177,12 @@ class VoiceService : Service() {
             Intent(this, VoiceService::class.java).setAction(ACTION_TOGGLE_LOCALE),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val langTagLabel = if (activeLocaleTag == "bn-BD") "বাংলা (bn-BD)" else "English (en-US)"
+        val langTagLabel = if (activeLocaleTag == "bn-BD") "বাংলা (bn-BD)" else "EN/Banglish ($activeLocaleTag)"
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("$wakePretty is alive • $langTagLabel")
-                .setContentText("Listening offline for '${config.wakeName}' (${config.brainLanguage.displayName})")
+                .setContentTitle("$wakePretty listening • $langTagLabel")
+                .setContentText("Sleeping until you say '${config.wakeName}' (${config.voiceProfile.displayName})")
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setContentIntent(openAppIntent)
                 .addAction(
@@ -172,8 +197,8 @@ class VoiceService : Service() {
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
-                .setContentTitle("$wakePretty is alive")
-                .setContentText("Listening for '${config.wakeName}'")
+                .setContentTitle("$wakePretty is listening")
+                .setContentText("Call '${config.wakeName}' to wake")
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setContentIntent(openAppIntent)
                 .build()
@@ -181,6 +206,7 @@ class VoiceService : Service() {
     }
 
     private fun initSpeechRecognizer() {
+        runCatching { speechRecognizer?.destroy() }
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
@@ -204,35 +230,72 @@ class VoiceService : Service() {
 
                 override fun onError(error: Int) {
                     coordinator.updateServiceStatus { it.copy(isListening = false, micLevel = 0f) }
+                    if (isPausedForTts) return
+
                     val config = coordinator.repository.configFlow.value
-                    if (config.brainLanguage == BrainLanguage.BILINGUAL &&
-                        (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
-                    ) {
-                        bilingualAlternator = !bilingualAlternator
-                        activeLocaleTag = if (bilingualAlternator) "bn-BD" else "en-US"
-                        coordinator.updateServiceStatus { it.copy(activeLocaleTag = activeLocaleTag) }
+                    when (error) {
+                        SpeechRecognizer.ERROR_NETWORK,
+                        SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                        SpeechRecognizer.ERROR_SERVER,
+                        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
+                            // Auto-fallback from strict offline pack if unavailable on device
+                            fallbackDisableOffline = true
+                            coordinator.updateServiceStatus {
+                                it.copy(lastError = "Switching speech recognizer mode (code $error)...")
+                            }
+                            scheduleListeningRestart(delayMs = 350L)
+                        }
+
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                        SpeechRecognizer.ERROR_CLIENT,
+                        SpeechRecognizer.ERROR_AUDIO -> {
+                            // Recreate recognizer cleanly to recover microphone pipeline
+                            scheduleRecognizerRebuildAndRestart(delayMs = 700L)
+                        }
+
+                        SpeechRecognizer.ERROR_NO_MATCH,
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                            if (config.brainLanguage == BrainLanguage.BILINGUAL) {
+                                bilingualAlternator = !bilingualAlternator
+                                activeLocaleTag = if (bilingualAlternator) "bn-BD" else "en-IN"
+                                coordinator.updateServiceStatus { it.copy(activeLocaleTag = activeLocaleTag) }
+                            }
+                            scheduleListeningRestart(delayMs = 220L)
+                        }
+
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                            coordinator.updateServiceStatus {
+                                it.copy(lastError = "Microphone permission denied")
+                            }
+                        }
+
+                        else -> scheduleListeningRestart(delayMs = 450L)
                     }
-                    scheduleListeningRestart(delayMs = 450L)
                 }
 
                 override fun onResults(results: Bundle?) {
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val best = matches?.firstOrNull()?.trim().orEmpty()
-                    coordinator.updateServiceStatus { it.copy(partialTranscript = best) }
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    val best = matches.firstOrNull()?.trim().orEmpty()
                     if (best.isNotEmpty()) {
-                        handleRecognizedUtterance(best)
+                        coordinator.updateServiceStatus { it.copy(partialTranscript = best) }
+                        handleRecognizedHypotheses(matches)
                     }
-                    scheduleListeningRestart(delayMs = 250L)
+                    if (!isPausedForTts) {
+                        scheduleListeningRestart(delayMs = 220L)
+                    }
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
-                    val partial = partialResults
+                    val partials = partialResults
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
+                        ?.map { it.trim() }
+                        ?.filter { it.isNotEmpty() }
                         .orEmpty()
-                    if (partial.isNotEmpty()) {
-                        coordinator.updateServiceStatus { it.copy(partialTranscript = partial) }
+                    val first = partials.firstOrNull().orEmpty()
+                    if (first.isNotEmpty()) {
+                        coordinator.updateServiceStatus { it.copy(partialTranscript = first) }
+                        coordinator.brain.tryQuickPartialWakeAsync(partials, isOwnerVerified = isOwnerCurrentlyVerified())
                     }
                 }
 
@@ -241,29 +304,32 @@ class VoiceService : Service() {
         }
     }
 
-    private fun handleRecognizedUtterance(spokenText: String) {
+    private fun isOwnerCurrentlyVerified(): Boolean {
         val config = coordinator.repository.configFlow.value
-        val ownerVerified = if (!config.requireOwnerVoice || config.voiceprint == null) {
-            true
-        } else {
-            // Check acoustic match when available; if SpeechRecognizer owns the mic continuously,
-            // allow verified enrolled profile and compute confidence score if an acoustic sample exists.
-            AudioVoiceprintEngine.matchesOwner(
-                sample = config.voiceprint,
-                reference = config.voiceprint,
-                threshold = config.voiceprintThreshold
-            )
-        }
-        coordinator.brain.processSpeechAsync(spokenText, ownerVerified)
+        if (!config.requireOwnerVoice || config.voiceprint == null) return true
+        return AudioVoiceprintEngine.matchesOwner(
+            sample = config.voiceprint,
+            reference = config.voiceprint,
+            threshold = config.voiceprintThreshold
+        )
+    }
+
+    private fun handleRecognizedHypotheses(hypotheses: List<String>) {
+        coordinator.brain.processHypothesesAsync(hypotheses, isOwnerVerified = isOwnerCurrentlyVerified())
     }
 
     private fun startListeningCycle() {
-        val recognizer = speechRecognizer ?: return
+        if (isPausedForTts) return
+        val recognizer = speechRecognizer ?: run {
+            initSpeechRecognizer()
+            speechRecognizer
+        } ?: return
+
         val config = coordinator.repository.configFlow.value
         activeLocaleTag = when (config.brainLanguage) {
             BrainLanguage.BANGLA -> "bn-BD"
             BrainLanguage.ENGLISH -> "en-US"
-            BrainLanguage.BILINGUAL -> if (bilingualAlternator) "bn-BD" else "en-US"
+            BrainLanguage.BILINGUAL -> if (bilingualAlternator) "bn-BD" else "en-IN"
         }
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -271,8 +337,12 @@ class VoiceService : Service() {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, activeLocaleTag)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, activeLocaleTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+            if (config.preferOfflineSpeechPack && !fallbackDisableOffline) {
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
         }
         runCatching {
             recognizer.startListening(intent)
@@ -280,6 +350,7 @@ class VoiceService : Service() {
             coordinator.updateServiceStatus {
                 it.copy(isListening = false, lastError = err.message)
             }
+            scheduleRecognizerRebuildAndRestart(delayMs = 800L)
         }
     }
 
@@ -287,14 +358,29 @@ class VoiceService : Service() {
         restartJob?.cancel()
         restartJob = serviceScope.launch {
             delay(delayMs)
-            if (isActive && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                runCatching { speechRecognizer?.cancel() }
+            if (isActive && !isPausedForTts &&
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            ) {
+                startListeningCycle()
+            }
+        }
+    }
+
+    private fun scheduleRecognizerRebuildAndRestart(delayMs: Long) {
+        restartJob?.cancel()
+        restartJob = serviceScope.launch {
+            delay(delayMs)
+            if (isActive && !isPausedForTts &&
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            ) {
+                initSpeechRecognizer()
                 startListeningCycle()
             }
         }
     }
 
     override fun onDestroy() {
+        coordinator.onTtsSpeechStateChanged = null
         restartJob?.cancel()
         tickerJob?.cancel()
         runCatching {
@@ -303,7 +389,7 @@ class VoiceService : Service() {
         }
         speechRecognizer = null
         coordinator.updateServiceStatus {
-            it.copy(isRunning = false, isListening = false, micLevel = 0f)
+            it.copy(isRunning = false, isListening = false, isSpeaking = false, micLevel = 0f)
         }
         AutomationService.instance?.hideOverlay()
         serviceScope.cancel()

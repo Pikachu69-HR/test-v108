@@ -26,29 +26,34 @@ import java.util.Locale
 
 data class BrainSnapshot(
     val mode: AssistantMode = AssistantMode.SLEEP,
-    val statusBanner: String = "Aura is resting",
+    val statusBanner: String = "Engine asleep • Call 'Meo' to wake",
     val draftMessage: String = "",
     val activeChatContact: String = "",
     val pendingProtectedApp: ControlledAppInfo? = null,
     val lastIntent: String = "Idle",
     val lastConfidence: Float = 1f,
+    val lastUnderstoodScreenText: String = "",
     val history: List<BrainLogEntry> = emptyList()
 )
 
 interface BrainActionBridge {
     fun showOverlay(message: String, mode: AssistantMode)
     fun hideOverlay()
+    fun speak(message: String)
     fun lockScreen(): Boolean
     fun openPackage(packageName: String, displayName: String): Boolean
     fun openWhatsAppChat(digitsOnlyNumber: String): Boolean
     fun typeMessage(text: String)
     fun clickSend(): Boolean
+    fun extractVisibleScreenText(): String
     fun requestPhonePasswordForApp(app: ControlledAppInfo)
 }
 
 /**
  * High-performance asynchronous Local AI Brain.
- * Runs all NLU classification, fuzzy contact/APK matching, and state transitions off the main thread.
+ * Starts in SLEEP mode, listens continuously for owner's wake name ("Meo" / "Aura"),
+ * wakes with Hinata-style greeting, understands English/Bangla/Banglish commands
+ * as well as visible screen text.
  */
 class LocalAiBrain(
     private val appContext: Context,
@@ -64,24 +69,32 @@ class LocalAiBrain(
     var actionBridge: BrainActionBridge? = null
 
     private var lastActivityMs: Long = 0L
+    private var lastWakeTimestampMs: Long = 0L
     private val draftBuilder = StringBuilder()
     private var targetChatName: String = ""
 
-    private val wakePrefixes = listOf("hey ", "hi ", "hello ", "ok ", "এই ", "হেই ", "ওহে ", "হ্যালো ")
+    private val wakePrefixes = listOf("hey ", "hi ", "hello ", "ok ", "এই ", "হেই ", "ওহে ", "হ্যালো ", "sun ", "shuno ")
 
     private val sleepKeywords = listOf(
-        "sleep", "go to sleep", "bye aura", "goodnight", "rest",
-        "ঘুমাও", "বন্ধ হও", "যাও", "বিদায়", "ghumao", "bondho koro"
+        "sleep", "go to sleep", "bye meo", "bye aura", "goodnight", "rest",
+        "ঘুমাও", "বন্ধ হও", "যাও", "বিদায়", "ghumao", "ghuma", "bondho koro"
     )
 
     private val lockKeywords = listOf(
         "lock", "lock phone", "lock screen", "lock my phone",
-        "ফোন লক করো", "লক করো", "স্ক্রিন লক", "লক", "lock koro", "tala dao"
+        "ফোন লক করো", "লক করো", "স্ক্রিন লক", "লক", "lock koro", "phone lock koro", "tala dao"
     )
 
     private val unlockKeywords = listOf(
         "unlock", "unlock phone", "open lock",
-        "আনলক", "ফোন আনলক করো", "খোলো ফোন"
+        "আনলক", "ফোন আনলক করো", "খোলো ফোন", "unlock koro"
+    )
+
+    private val readScreenKeywords = listOf(
+        "read screen", "understand screen", "understand text", "read text",
+        "what is on screen", "whats on screen", "summarize screen",
+        "স্ক্রিন পড়ো", "স্ক্রিন পড়ো", "লেখা পড়ো", "লেখা পড়ো", "লেখা বোঝো",
+        "ekhane ki lekha", "screen poro", "lekha poro"
     )
 
     private val openPrefixes = listOf(
@@ -90,7 +103,7 @@ class LocalAiBrain(
     )
 
     private val openSuffixes = listOf(
-        " খোলো", " চালু করো", " ওপেন করো", " kholo", " chalu koro", " open koro"
+        " খোলো", " চালু করো", " ওপেন করো", " kholo", " chalu koro", " open koro", " open"
     )
 
     private val messagePrefixes = listOf(
@@ -113,13 +126,65 @@ class LocalAiBrain(
         "বাতিল", "বাতিল করো", "থামো", "batil"
     )
 
-    private val batteryKeywords = listOf("battery", "charge", "power", "ব্যাটারি", "চার্জ")
-    private val timeKeywords = listOf("time", "clock", "what time", "সময়", "কয়টা বাজে", "সময়")
-    private val helpKeywords = listOf("help", "commands", "what can you do", "সাহায্য", "তুমি কি করতে পারো")
+    private val batteryKeywords = listOf("battery", "charge", "power", "ব্যাটারি", "চার্জ", "battery koto")
+    private val timeKeywords = listOf("time", "clock", "what time", "সময়", "কয়টা বাজে", "সময়", "koyta baje")
+    private val helpKeywords = listOf("help", "commands", "what can you do", "সাহায্য", "তুমি কি করতে পারো", "ki korte paro")
+    private val greetingKeywords = listOf("how are you", "kemon acho", "kemon achen", "কেমন আছো", "কেমন আছেন")
+    private val identityKeywords = listOf("who are you", "your name", "tomar nam ki", "তোমার নাম কি", "তুমি কে")
+
+    /**
+     * Called when the engine starts: enters SLEEP mode while listening continuously.
+     */
+    suspend fun enterSleepListeningMode() = mutex.withLock {
+        val config = configProvider()
+        val niceName = capitalizeWake(config.wakeName)
+        draftBuilder.clear()
+        targetChatName = ""
+        val sleepBanner = "Sleeping • Call '$niceName' to wake me"
+        _snapshot.value = _snapshot.value.copy(
+            mode = AssistantMode.SLEEP,
+            statusBanner = sleepBanner,
+            lastIntent = "ENGINE_SLEEP_LISTEN"
+        )
+        if (config.showOverlayWhileSleeping) {
+            actionBridge?.showOverlay(sleepBanner, AssistantMode.SLEEP)
+        } else {
+            actionBridge?.hideOverlay()
+        }
+    }
+
+    /**
+     * Fast wake check for partial speech results so calling "Meo" wakes instantly.
+     */
+    fun tryQuickPartialWakeAsync(hypotheses: List<String>, isOwnerVerified: Boolean) {
+        if (_snapshot.value.mode != AssistantMode.SLEEP) return
+        val now = System.currentTimeMillis()
+        if (now - lastWakeTimestampMs < 1800L) return
+        val config = configProvider()
+        val matched = hypotheses.firstOrNull { hearsWakeWord(it.lowercase(Locale.ROOT), config.wakeName) }
+        if (matched != null) {
+            // Only quick-wake on short pure wake call so multi-word commands wait for final utterance
+            val stripped = stripWakePhrase(matched.lowercase(Locale.ROOT), config.wakeName)
+            if (stripped.isBlank()) {
+                processSpeechAsync(matched, isOwnerVerified)
+            }
+        }
+    }
 
     fun processSpeechAsync(rawInput: String, isOwnerVerified: Boolean) {
         brainScope.launch {
             processSpeech(rawInput, isOwnerVerified)
+        }
+    }
+
+    fun processHypothesesAsync(hypotheses: List<String>, isOwnerVerified: Boolean) {
+        brainScope.launch {
+            if (hypotheses.isEmpty()) return@launch
+            val config = configProvider()
+            val bestWakeMatch = hypotheses.firstOrNull {
+                hearsWakeWord(it.lowercase(Locale.ROOT), config.wakeName)
+            }
+            processSpeech(bestWakeMatch ?: hypotheses.first(), isOwnerVerified)
         }
     }
 
@@ -129,87 +194,77 @@ class LocalAiBrain(
 
         val config = configProvider()
         val normalized = raw.lowercase(Locale.ROOT)
-        val useBangla = shouldRespondInBangla(raw, config.brainLanguage)
+        val useBanglaScript = TextMatcher.containsBanglaScript(raw) || config.brainLanguage == BrainLanguage.BANGLA
         val detectedLang = if (TextMatcher.containsBanglaScript(raw)) "bn-BD" else "en-US"
-
         val currentMode = _snapshot.value.mode
 
-        // 1. SLEEP mode: strictly wait for wake word from verified owner (if required)
+        // 1. SLEEP mode: listen continuously until owner calls wake name ("Meo" / "Aura" / custom)
         if (currentMode == AssistantMode.SLEEP) {
-            val heardWake = hearsWakeWord(normalized, config.wakeName)
-            if (heardWake) {
-                if (config.requireOwnerVoice && !isOwnerVerified) {
-                    val deniedMsg = if (useBangla) {
-                        "মালিকের কণ্ঠস্বর মেলেনি। প্রবেশাধিকার সংরক্ষিত।"
-                    } else {
-                        "Owner voiceprint mismatch. Access locked."
-                    }
-                    recordAndEmit(
-                        raw = raw,
-                        lang = detectedLang,
-                        intent = "VOICEPRINT_DENIED",
-                        response = deniedMsg,
-                        confidence = 0.85f,
-                        ownerVerified = false,
-                        newMode = AssistantMode.SLEEP
-                    )
-                    actionBridge?.showOverlay(deniedMsg, AssistantMode.SLEEP)
-                    return@withLock
-                }
+            if (!hearsWakeWord(normalized, config.wakeName)) return@withLock
 
-                lastActivityMs = System.currentTimeMillis()
-                val trailingCommand = stripWakePhrase(normalized, config.wakeName)
-                if (trailingCommand.isNotBlank()) {
-                    // Wake and immediately execute the chained command!
-                    _snapshot.value = _snapshot.value.copy(mode = AssistantMode.AWAKE)
-                    handleAwakeCommand(trailingCommand, raw, detectedLang, useBangla, config, isOwnerVerified)
+            // Prevent duplicate wake trigger within 1.8 seconds (e.g. partial + final result)
+            val now = System.currentTimeMillis()
+            if (now - lastWakeTimestampMs < 1800L) return@withLock
+
+            if (config.requireOwnerVoice && !isOwnerVerified) {
+                val deniedMsg = "Owner voiceprint mismatch. Access locked."
+                recordAndEmit(
+                    raw = raw,
+                    lang = detectedLang,
+                    intent = "VOICEPRINT_DENIED",
+                    response = deniedMsg,
+                    confidence = 0.88f,
+                    ownerVerified = false,
+                    newMode = AssistantMode.SLEEP
+                )
+                actionBridge?.showOverlay(deniedMsg, AssistantMode.SLEEP)
+                if (config.voiceReplyEnabled) actionBridge?.speak(deniedMsg)
+                return@withLock
+            }
+
+            lastWakeTimestampMs = now
+            lastActivityMs = now
+            val trailingCommand = stripWakePhrase(normalized, config.wakeName)
+            if (trailingCommand.isNotBlank()) {
+                _snapshot.value = _snapshot.value.copy(mode = AssistantMode.AWAKE)
+                handleAwakeCommand(trailingCommand, raw, detectedLang, useBanglaScript, config, isOwnerVerified)
+            } else {
+                val niceName = capitalizeWake(config.wakeName)
+                val greet = if (config.brainLanguage == BrainLanguage.BANGLA && TextMatcher.containsBanglaScript(raw)) {
+                    "কেমন আছেন মাস্টার? আমি $niceName, আমি রেডি আপনার কমান্ড মানার জন্য।"
                 } else {
-                    val greet = if (useBangla) {
-                        "${capitalizeWake(config.wakeName)}: হ্যাঁ, আমি শুনছি!"
-                    } else {
-                        "${capitalizeWake(config.wakeName)}: I'm alive and listening!"
-                    }
-                    recordAndEmit(
-                        raw = raw,
-                        lang = detectedLang,
-                        intent = "WAKE",
-                        response = greet,
-                        confidence = 0.98f,
-                        ownerVerified = isOwnerVerified,
-                        newMode = AssistantMode.AWAKE
-                    )
-                    actionBridge?.showOverlay(greet, AssistantMode.AWAKE)
+                    "Kemon achen Master? Ami $niceName, ami ready apnar command manar jonno."
                 }
+                recordAndEmit(
+                    raw = raw,
+                    lang = detectedLang,
+                    intent = "WAKE_GREETING",
+                    response = greet,
+                    confidence = 0.99f,
+                    ownerVerified = isOwnerVerified,
+                    newMode = AssistantMode.AWAKE
+                )
+                actionBridge?.showOverlay(greet, AssistantMode.AWAKE)
+                if (config.voiceReplyEnabled) actionBridge?.speak(greet)
             }
             return@withLock
         }
 
         // 2. Active modes: enforce owner voiceprint if enabled
         if (config.requireOwnerVoice && !isOwnerVerified) {
-            val deniedMsg = if (useBangla) {
-                "শুধুমাত্র মালিকের কণ্ঠস্বর অনুমোদিত।"
-            } else {
-                "Unauthorized voice ignored."
-            }
-            recordAndEmit(
-                raw = raw,
-                lang = detectedLang,
-                intent = "OWNER_GATE_BLOCKED",
-                response = deniedMsg,
-                confidence = 0.82f,
-                ownerVerified = false,
-                newMode = currentMode
-            )
+            val deniedMsg = "Only the owner's voice is allowed."
+            recordAndEmit(raw, detectedLang, "OWNER_GATE_BLOCKED", deniedMsg, 0.84f, false, currentMode)
             actionBridge?.showOverlay(deniedMsg, currentMode)
+            if (config.voiceReplyEnabled) actionBridge?.speak(deniedMsg)
             return@withLock
         }
 
         lastActivityMs = System.currentTimeMillis()
 
         when (currentMode) {
-            AssistantMode.AWAKE -> handleAwakeCommand(normalized, raw, detectedLang, useBangla, config, isOwnerVerified)
-            AssistantMode.COMPOSING -> handleComposing(raw, normalized, detectedLang, useBangla, isOwnerVerified)
-            AssistantMode.READY_TO_SEND -> handleReadyToSend(raw, normalized, detectedLang, useBangla, isOwnerVerified)
+            AssistantMode.AWAKE -> handleAwakeCommand(normalized, raw, detectedLang, useBanglaScript, config, isOwnerVerified)
+            AssistantMode.COMPOSING -> handleComposing(raw, normalized, detectedLang, useBanglaScript, config, isOwnerVerified)
+            AssistantMode.READY_TO_SEND -> handleReadyToSend(raw, normalized, detectedLang, useBanglaScript, config, isOwnerVerified)
             AssistantMode.SLEEP -> Unit
         }
     }
@@ -217,46 +272,43 @@ class LocalAiBrain(
     suspend fun tickInactivity() = mutex.withLock {
         val mode = _snapshot.value.mode
         if (mode == AssistantMode.SLEEP) return@withLock
-        val limitMs = if (mode == AssistantMode.AWAKE) 22_000L else 120_000L
+        val limitMs = if (mode == AssistantMode.AWAKE) 28_000L else 120_000L
         if (System.currentTimeMillis() - lastActivityMs > limitMs) {
-            goToSleep("Auto-sleep after inactivity", useBangla = false)
+            goToSleep("Sleeping • Call '${capitalizeWake(configProvider().wakeName)}' anytime", speakGoodbye = false)
         }
     }
 
     suspend fun wakeManually() = mutex.withLock {
         val config = configProvider()
+        val niceName = capitalizeWake(config.wakeName)
         lastActivityMs = System.currentTimeMillis()
-        val msg = "${capitalizeWake(config.wakeName)}: Ready for Bangla or English commands!"
+        lastWakeTimestampMs = lastActivityMs
+        val greet = "Kemon achen Master? Ami $niceName, ami ready apnar command manar jonno."
         recordAndEmit(
             raw = "(Manual Wake)",
             lang = config.brainLanguage.code,
             intent = "MANUAL_WAKE",
-            response = msg,
+            response = greet,
             confidence = 1f,
             ownerVerified = true,
             newMode = AssistantMode.AWAKE
         )
-        actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+        actionBridge?.showOverlay(greet, AssistantMode.AWAKE)
+        if (config.voiceReplyEnabled) actionBridge?.speak(greet)
     }
 
     suspend fun sleepManually() = mutex.withLock {
-        goToSleep("Aura went to sleep", useBangla = false)
+        goToSleep("Sleeping • Call '${capitalizeWake(configProvider().wakeName)}' anytime", speakGoodbye = false)
     }
 
     suspend fun authorizePendingProtectedApp(app: ControlledAppInfo) = mutex.withLock {
+        val config = configProvider()
         _snapshot.value = _snapshot.value.copy(pendingProtectedApp = null)
         val launched = actionBridge?.openPackage(app.packageName, app.displayName) ?: false
-        val msg = if (launched) "Verified & started ${app.displayName}" else "Could not launch ${app.displayName}"
-        recordAndEmit(
-            raw = "(Phone Password Verified)",
-            lang = "en-US",
-            intent = "PROTECTED_APK_UNLOCKED",
-            response = msg,
-            confidence = 1f,
-            ownerVerified = true,
-            newMode = AssistantMode.AWAKE
-        )
+        val msg = if (launched) "Verified Master. Starting ${app.displayName}." else "Could not launch ${app.displayName}."
+        recordAndEmit("(Phone Password Verified)", "en-US", "PROTECTED_APK_UNLOCKED", msg, 1f, true, AssistantMode.AWAKE)
         actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+        if (config.voiceReplyEnabled) actionBridge?.speak(msg)
     }
 
     suspend fun dismissPendingProtectedApp() = mutex.withLock {
@@ -267,7 +319,7 @@ class LocalAiBrain(
         normalized: String,
         raw: String,
         detectedLang: String,
-        useBangla: Boolean,
+        useBanglaScript: Boolean,
         config: AuraConfig,
         isOwnerVerified: Boolean
     ) {
@@ -275,137 +327,129 @@ class LocalAiBrain(
 
         when {
             TextMatcher.fuzzyMatchesKeyword(cleaned, sleepKeywords) -> {
-                val msg = if (useBangla) "আচ্ছা, আমি ঘুমাচ্ছি।" else "Going to sleep now."
-                goToSleep(msg, useBangla)
+                val msg = if (useBanglaScript) "আচ্ছা মাস্টার, আমি ঘুমাচ্ছি। ডাকলেই চলে আসবো।" else "Ji Master, ami ghumacchi. Daklei abar uthe jabo."
+                goToSleep(msg, speakGoodbye = config.voiceReplyEnabled)
+            }
+
+            TextMatcher.fuzzyMatchesKeyword(cleaned, greetingKeywords) -> {
+                val msg = "Ami bhalo achi Master! Apnar ki kono sahajjo lagbe?"
+                respond(raw, detectedLang, "GREETING_CHAT", msg, 0.97f, isOwnerVerified, AssistantMode.AWAKE, config)
+            }
+
+            TextMatcher.fuzzyMatchesKeyword(cleaned, identityKeywords) -> {
+                val niceName = capitalizeWake(config.wakeName)
+                val msg = "Amar nam $niceName, Master. Ami apnar personal offline voice companion."
+                respond(raw, detectedLang, "IDENTITY", msg, 0.98f, isOwnerVerified, AssistantMode.AWAKE, config)
+            }
+
+            TextMatcher.fuzzyMatchesKeyword(cleaned, readScreenKeywords) -> {
+                handleUnderstandScreenText(raw, detectedLang, config, isOwnerVerified)
             }
 
             TextMatcher.fuzzyMatchesKeyword(cleaned, unlockKeywords) -> {
-                val msg = if (useBangla) {
-                    "অ্যান্ড্রয়েড নিরাপত্তার কারণে ভয়েস দিয়ে ফোন আনলক করা যায় না। ফিংগারপ্রিন্ট বা পিন ব্যবহার করুন।"
-                } else {
-                    "Android blocks voice unlock for security. Use your fingerprint or phone password."
-                }
-                recordAndEmit(raw, detectedLang, "UNLOCK_POLICY_INFO", msg, 0.96f, isOwnerVerified, AssistantMode.AWAKE)
-                actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+                val msg = "Master, Android security-r jonno voice diye phone unlock kora jay na. Fingerprint ba password din."
+                respond(raw, detectedLang, "UNLOCK_POLICY_INFO", msg, 0.96f, isOwnerVerified, AssistantMode.AWAKE, config)
             }
 
             TextMatcher.fuzzyMatchesKeyword(cleaned, lockKeywords) -> {
                 val locked = actionBridge?.lockScreen() == true
                 val msg = if (locked) {
-                    if (useBangla) "ফোন লক করা হয়েছে।" else "Phone locked."
+                    "Phone lock kore diyechi Master."
                 } else {
-                    if (useBangla) "লক করতে অ্যাক্সেসিবিলিটি সেবা চালু করুন।" else "Enable Accessibility service to lock screen."
+                    "Lock korte Accessibility service on korun Master."
                 }
-                recordAndEmit(raw, detectedLang, "LOCK_SCREEN", msg, 0.97f, isOwnerVerified, AssistantMode.AWAKE)
-                actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+                respond(raw, detectedLang, "LOCK_SCREEN", msg, 0.97f, isOwnerVerified, AssistantMode.AWAKE, config)
             }
 
             extractAppTarget(cleaned) != null -> {
                 val appQuery = extractAppTarget(cleaned)!!
-                handleOpenApp(appQuery, raw, detectedLang, useBangla, config, isOwnerVerified)
+                handleOpenApp(appQuery, raw, detectedLang, config, isOwnerVerified)
             }
 
             extractMessageTarget(cleaned) != null -> {
                 val contactQuery = extractMessageTarget(cleaned)!!
-                handleStartMessage(contactQuery, raw, detectedLang, useBangla, config, isOwnerVerified)
+                handleStartMessage(contactQuery, raw, detectedLang, config, isOwnerVerified)
             }
 
             TextMatcher.fuzzyMatchesKeyword(cleaned, batteryKeywords) -> {
                 val bm = appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
                 val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
                 val msg = if (pct >= 0) {
-                    if (useBangla) "ফোনের ব্যাটারি এখন $pct% আছে।" else "Battery level is $pct%."
+                    "Master, phone-er battery ekhon $pct percent ache."
                 } else {
-                    if (useBangla) "ব্যাটারির তথ্য পাওয়া যায়নি।" else "Battery status unavailable."
+                    "Battery information pawa jacche na Master."
                 }
-                recordAndEmit(raw, detectedLang, "QUERY_BATTERY", msg, 0.95f, isOwnerVerified, AssistantMode.AWAKE)
-                actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+                respond(raw, detectedLang, "QUERY_BATTERY", msg, 0.95f, isOwnerVerified, AssistantMode.AWAKE, config)
             }
 
             TextMatcher.fuzzyMatchesKeyword(cleaned, timeKeywords) -> {
                 val timeStr = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
-                val msg = if (useBangla) "এখন সময় $timeStr।" else "The current time is $timeStr."
-                recordAndEmit(raw, detectedLang, "QUERY_TIME", msg, 0.95f, isOwnerVerified, AssistantMode.AWAKE)
-                actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+                val msg = "Master, ekhon shomoy $timeStr."
+                respond(raw, detectedLang, "QUERY_TIME", msg, 0.95f, isOwnerVerified, AssistantMode.AWAKE, config)
             }
 
             TextMatcher.fuzzyMatchesKeyword(cleaned, helpKeywords) -> {
-                val msg = if (useBangla) {
-                    "বলুন: 'হোয়াটসঅ্যাপ খোলো', 'ফোন লক করো', 'মেসেজ [নাম]', 'ব্যাটারি', বা 'ঘুমাও'।"
-                } else {
-                    "Try: 'open WhatsApp', 'lock phone', 'message [name]', 'battery', 'time', or 'sleep'."
-                }
-                recordAndEmit(raw, detectedLang, "HELP", msg, 0.94f, isOwnerVerified, AssistantMode.AWAKE)
-                actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+                val msg = "Master, apni bolte paren: open WhatsApp, read screen, phone lock koro, battery koto, ba ghumao."
+                respond(raw, detectedLang, "HELP", msg, 0.95f, isOwnerVerified, AssistantMode.AWAKE, config)
             }
 
             else -> {
-                val msg = if (useBangla) {
-                    "বুঝতে পারিনি: \"$raw\""
+                // Also support saying just a controlled app name directly (e.g. "WhatsApp")
+                val directAppMatch = findBestControlledApp(cleaned, config.controlledApps)
+                if (directAppMatch != null && directAppMatch.second <= 1) {
+                    handleOpenApp(cleaned, raw, detectedLang, config, isOwnerVerified)
                 } else {
-                    "Command not recognized: \"$raw\""
+                    val msg = "Master, ami eta bujhte parini: \"$raw\". Bolun open app, read screen, lock, ba message."
+                    respond(raw, detectedLang, "UNKNOWN", msg, 0.35f, isOwnerVerified, AssistantMode.AWAKE, config)
                 }
-                recordAndEmit(raw, detectedLang, "UNKNOWN", msg, 0.30f, isOwnerVerified, AssistantMode.AWAKE)
-                actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
             }
         }
+    }
+
+    private suspend fun handleUnderstandScreenText(
+        raw: String,
+        detectedLang: String,
+        config: AuraConfig,
+        isOwnerVerified: Boolean
+    ) {
+        val extracted = actionBridge?.extractVisibleScreenText()?.trim().orEmpty()
+        if (extracted.isEmpty()) {
+            val msg = "Master, screen-er text porte Accessibility service on korun ba kono text screen khulun."
+            respond(raw, detectedLang, "UNDERSTAND_SCREEN_EMPTY", msg, 0.85f, isOwnerVerified, AssistantMode.AWAKE, config)
+            return
+        }
+        val cleanPreview = extracted.take(260)
+        _snapshot.value = _snapshot.value.copy(lastUnderstoodScreenText = extracted)
+        val msg = "Screen-e lekha ache: $cleanPreview"
+        respond(raw, detectedLang, "UNDERSTAND_SCREEN_TEXT", msg, 0.96f, isOwnerVerified, AssistantMode.AWAKE, config)
     }
 
     private suspend fun handleOpenApp(
         spokenApp: String,
         raw: String,
         detectedLang: String,
-        useBangla: Boolean,
         config: AuraConfig,
         isOwnerVerified: Boolean
     ) {
         val allowed = config.controlledApps
         if (allowed.isEmpty()) {
-            val msg = if (useBangla) {
-                "প্রথমে APK Control ট্যাব থেকে অনুমোদিত অ্যাপ যোগ করুন।"
-            } else {
-                "Import or enable apps in APK Control first."
-            }
-            recordAndEmit(raw, detectedLang, "OPEN_APP_NONE_ALLOWED", msg, 0.90f, isOwnerVerified, AssistantMode.AWAKE)
-            actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+            val msg = "Master, age APK Control tab theke app add korun."
+            respond(raw, detectedLang, "OPEN_APP_NONE_ALLOWED", msg, 0.90f, isOwnerVerified, AssistantMode.AWAKE, config)
             return
         }
 
-        val expanded = TextMatcher.expandBanglaAppAlias(spokenApp)
-        val queryNorm = TextMatcher.normalizeLatinOrBangla(expanded)
-
-        val match = allowed.mapNotNull { app ->
-            val nameDist = TextMatcher.levenshtein(queryNorm, TextMatcher.normalizeLatinOrBangla(app.displayName))
-            val aliasDist = TextMatcher.levenshtein(queryNorm, TextMatcher.normalizeLatinOrBangla(app.voiceAlias))
-            val containsBonus = if (
-                app.displayName.lowercase().contains(expanded) ||
-                app.voiceAlias.lowercase().contains(expanded) ||
-                expanded.contains(app.displayName.lowercase())
-            ) 0 else minOf(nameDist, aliasDist)
-            app to containsBonus
-        }.minByOrNull { it.second }
-
+        val match = findBestControlledApp(spokenApp, allowed)
         if (match == null || match.second > 3) {
-            val msg = if (useBangla) {
-                "'$spokenApp' অনুমোদিত APK তালিকায় নেই।"
-            } else {
-                "'$spokenApp' is not in your controlled APK list."
-            }
-            recordAndEmit(raw, detectedLang, "OPEN_APP_DENIED", msg, 0.65f, isOwnerVerified, AssistantMode.AWAKE)
-            actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+            val msg = "Master, '$spokenApp' apnar controlled APK list-e nei."
+            respond(raw, detectedLang, "OPEN_APP_DENIED", msg, 0.65f, isOwnerVerified, AssistantMode.AWAKE, config)
             return
         }
 
         val targetApp = match.first
         if (targetApp.requirePhonePassword) {
-            val msg = if (useBangla) {
-                "${targetApp.displayName} চালু করতে ফোনের পাসওয়ার্ড প্রয়োজন।"
-            } else {
-                "Phone password required to open ${targetApp.displayName}."
-            }
+            val msg = "${targetApp.displayName} khulte apnar phone password din Master."
             _snapshot.value = _snapshot.value.copy(pendingProtectedApp = targetApp)
-            recordAndEmit(raw, detectedLang, "OPEN_APP_NEEDS_PASSWORD", msg, 0.95f, isOwnerVerified, AssistantMode.AWAKE)
-            actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+            respond(raw, detectedLang, "OPEN_APP_NEEDS_PASSWORD", msg, 0.95f, isOwnerVerified, AssistantMode.AWAKE, config)
             actionBridge?.requestPhonePasswordForApp(targetApp)
             return
         }
@@ -414,44 +458,51 @@ class LocalAiBrain(
             ?: launchFallbackDirectly(targetApp.packageName)
 
         val msg = if (opened) {
-            if (useBangla) "${targetApp.displayName} চালু করা হয়েছে।" else "Started ${targetApp.displayName}."
+            "${targetApp.displayName} open kore diyechi Master."
         } else {
-            if (useBangla) "${targetApp.displayName} ইনস্টল করা নেই।" else "${targetApp.displayName} is not installed on this device."
+            "${targetApp.displayName} ei phone-e install kora nei Master."
         }
-        recordAndEmit(raw, detectedLang, "OPEN_APP", msg, 0.96f, isOwnerVerified, AssistantMode.AWAKE)
-        actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+        respond(raw, detectedLang, "OPEN_APP", msg, 0.97f, isOwnerVerified, AssistantMode.AWAKE, config)
+    }
+
+    private fun findBestControlledApp(spokenApp: String, allowed: List<ControlledAppInfo>): Pair<ControlledAppInfo, Int>? {
+        val expanded = TextMatcher.expandBanglaAppAlias(spokenApp)
+        val queryNorm = TextMatcher.normalizeLatinOrBangla(expanded)
+        if (queryNorm.isEmpty()) return null
+
+        return allowed.map { app ->
+            val nameNorm = TextMatcher.normalizeLatinOrBangla(app.displayName)
+            val aliasNorm = TextMatcher.normalizeLatinOrBangla(app.voiceAlias)
+            val nameDist = TextMatcher.levenshtein(queryNorm, nameNorm)
+            val aliasDist = TextMatcher.levenshtein(queryNorm, aliasNorm)
+            val score = if (
+                nameNorm.contains(queryNorm) ||
+                aliasNorm.contains(queryNorm) ||
+                queryNorm.contains(nameNorm)
+            ) 0 else minOf(nameDist, aliasDist)
+            app to score
+        }.minByOrNull { it.second }
     }
 
     private suspend fun handleStartMessage(
         spokenContact: String,
         raw: String,
         detectedLang: String,
-        useBangla: Boolean,
         config: AuraConfig,
         isOwnerVerified: Boolean
     ) {
         val whatsappPkg = "com.whatsapp"
         val isWhatsAppAllowed = config.controlledApps.any { it.packageName == whatsappPkg }
         if (!isWhatsAppAllowed) {
-            val msg = if (useBangla) {
-                "মেসেজ পাঠাতে APK Control-এ WhatsApp অনুমোদন করুন।"
-            } else {
-                "Allow WhatsApp in APK Control to send voice messages."
-            }
-            recordAndEmit(raw, detectedLang, "MESSAGE_BLOCKED", msg, 0.90f, isOwnerVerified, AssistantMode.AWAKE)
-            actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+            val msg = "Message pathate APK Control-e WhatsApp allow korun Master."
+            respond(raw, detectedLang, "MESSAGE_BLOCKED", msg, 0.90f, isOwnerVerified, AssistantMode.AWAKE, config)
             return
         }
 
         val contact = withContext(Dispatchers.IO) { findContactNumber(spokenContact) }
         if (contact == null) {
-            val msg = if (useBangla) {
-                "কন্ট্যাক্টে '$spokenContact' পাওয়া যায়নি।"
-            } else {
-                "Contact not found: $spokenContact"
-            }
-            recordAndEmit(raw, detectedLang, "CONTACT_NOT_FOUND", msg, 0.70f, isOwnerVerified, AssistantMode.AWAKE)
-            actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+            val msg = "Master, contact-e '$spokenContact' khuje paini."
+            respond(raw, detectedLang, "CONTACT_NOT_FOUND", msg, 0.70f, isOwnerVerified, AssistantMode.AWAKE, config)
             return
         }
 
@@ -460,55 +511,44 @@ class LocalAiBrain(
         val digits = contact.second.filter { it.isDigit() }
         actionBridge?.openWhatsAppChat(digits)
 
-        val msg = if (useBangla) {
-            "${contact.first}-এর সাথে চ্যাট খোলা হয়েছে। মেসেজ বলুন, তারপর 'শেষ' বলুন।"
-        } else {
-            "Chat with ${contact.first}. Speak your message, then say 'done'."
-        }
-        recordAndEmit(raw, detectedLang, "START_MESSAGE", msg, 0.94f, isOwnerVerified, AssistantMode.COMPOSING)
-        actionBridge?.showOverlay(msg, AssistantMode.COMPOSING)
+        val msg = "${contact.first}-er chat khulechi Master. Message bolun, tarpor 'done' bolun."
+        respond(raw, detectedLang, "START_MESSAGE", msg, 0.95f, isOwnerVerified, AssistantMode.COMPOSING, config)
     }
 
     private suspend fun handleComposing(
         raw: String,
         normalized: String,
         detectedLang: String,
-        useBangla: Boolean,
+        useBanglaScript: Boolean,
+        config: AuraConfig,
         isOwnerVerified: Boolean
     ) {
         when {
             TextMatcher.fuzzyMatchesKeyword(normalized, cancelKeywords) -> {
-                cancelComposition(raw, detectedLang, useBangla, isOwnerVerified)
+                cancelComposition(raw, detectedLang, config, isOwnerVerified)
             }
 
             TextMatcher.fuzzyMatchesKeyword(normalized, doneKeywords) -> {
                 val text = draftBuilder.toString().trim()
                 if (text.isEmpty()) {
-                    val msg = if (useBangla) "মেসেজ খালি আছে।" else "Message draft is empty."
-                    recordAndEmit(raw, detectedLang, "DRAFT_EMPTY", msg, 0.9f, isOwnerVerified, AssistantMode.COMPOSING)
-                    actionBridge?.showOverlay(msg, AssistantMode.COMPOSING)
+                    val msg = "Message draft khali ache Master."
+                    respond(raw, detectedLang, "DRAFT_EMPTY", msg, 0.9f, isOwnerVerified, AssistantMode.COMPOSING, config)
                     return
                 }
                 actionBridge?.typeMessage(text)
-                val msg = if (useBangla) {
-                    "মেসেজ টাইপ করা হয়েছে। পাঠাতে 'পাঠাও' বা বাতিল করতে 'বাতিল' বলুন।"
-                } else {
-                    "Typed message. Say 'send' to deliver or 'cancel'."
-                }
-                recordAndEmit(raw, detectedLang, "FINISH_DRAFT", msg, 0.97f, isOwnerVerified, AssistantMode.READY_TO_SEND)
-                actionBridge?.showOverlay(msg, AssistantMode.READY_TO_SEND)
+                val msg = "Message likhe diyechi Master. Pathate 'send' ba 'cancel' bolun."
+                respond(raw, detectedLang, "FINISH_DRAFT", msg, 0.97f, isOwnerVerified, AssistantMode.READY_TO_SEND, config)
             }
 
             TextMatcher.fuzzyMatchesKeyword(normalized, sendKeywords) -> {
-                val msg = if (useBangla) "আগে 'শেষ' বলুন, তারপর 'পাঠাও' বলুন।" else "Say 'done' first, then 'send'."
-                recordAndEmit(raw, detectedLang, "NEED_DONE_FIRST", msg, 0.9f, isOwnerVerified, AssistantMode.COMPOSING)
-                actionBridge?.showOverlay(msg, AssistantMode.COMPOSING)
+                val msg = "Age 'done' bolun Master, tarpor 'send' bolben."
+                respond(raw, detectedLang, "NEED_DONE_FIRST", msg, 0.9f, isOwnerVerified, AssistantMode.COMPOSING, config)
             }
 
             else -> {
                 if (draftBuilder.isNotEmpty()) draftBuilder.append(' ')
                 draftBuilder.append(raw)
-                val msg = if (useBangla) "খসড়া: \"${draftBuilder}\"" else "Draft: \"${draftBuilder}\""
+                val msg = if (useBanglaScript) "খসড়া: \"$draftBuilder\"" else "Draft: \"$draftBuilder\""
                 recordAndEmit(raw, detectedLang, "APPEND_DRAFT", msg, 0.93f, isOwnerVerified, AssistantMode.COMPOSING)
                 actionBridge?.showOverlay(msg, AssistantMode.COMPOSING)
             }
@@ -519,7 +559,8 @@ class LocalAiBrain(
         raw: String,
         normalized: String,
         detectedLang: String,
-        useBangla: Boolean,
+        useBanglaScript: Boolean,
+        config: AuraConfig,
         isOwnerVerified: Boolean
     ) {
         when {
@@ -527,23 +568,21 @@ class LocalAiBrain(
                 val sent = actionBridge?.clickSend() == true
                 val msg = if (sent) {
                     draftBuilder.clear()
-                    if (useBangla) "$targetChatName-কে মেসেজ পাঠানো হয়েছে!" else "Message sent to $targetChatName!"
+                    "$targetChatName-ke message pathiye diyechi Master!"
                 } else {
-                    if (useBangla) "Send বোতাম পাওয়া যায়নি।" else "Send button not found in active chat."
+                    "Send button khuje paini Master."
                 }
                 val nextMode = if (sent) AssistantMode.AWAKE else AssistantMode.READY_TO_SEND
-                recordAndEmit(raw, detectedLang, "SEND_MESSAGE", msg, 0.97f, isOwnerVerified, nextMode)
-                actionBridge?.showOverlay(msg, nextMode)
+                respond(raw, detectedLang, "SEND_MESSAGE", msg, 0.97f, isOwnerVerified, nextMode, config)
             }
 
             TextMatcher.fuzzyMatchesKeyword(normalized, cancelKeywords) -> {
-                cancelComposition(raw, detectedLang, useBangla, isOwnerVerified)
+                cancelComposition(raw, detectedLang, config, isOwnerVerified)
             }
 
             else -> {
-                val msg = if (useBangla) "'পাঠাও' অথবা 'বাতিল' বলুন।" else "Say 'send' or 'cancel'."
-                recordAndEmit(raw, detectedLang, "AWAIT_SEND_CONFIRM", msg, 0.85f, isOwnerVerified, AssistantMode.READY_TO_SEND)
-                actionBridge?.showOverlay(msg, AssistantMode.READY_TO_SEND)
+                val msg = if (useBanglaScript) "'পাঠাও' অথবা 'বাতিল' বলুন।" else "Master, 'send' ba 'cancel' bolun."
+                respond(raw, detectedLang, "AWAIT_SEND_CONFIRM", msg, 0.85f, isOwnerVerified, AssistantMode.READY_TO_SEND, config)
             }
         }
     }
@@ -551,30 +590,54 @@ class LocalAiBrain(
     private fun cancelComposition(
         raw: String,
         detectedLang: String,
-        useBangla: Boolean,
+        config: AuraConfig,
         isOwnerVerified: Boolean
     ) {
         actionBridge?.typeMessage("")
         draftBuilder.clear()
         targetChatName = ""
-        val msg = if (useBangla) "মেসেজ বাতিল করা হয়েছে।" else "Cancelled draft."
-        recordAndEmit(raw, detectedLang, "CANCEL_MESSAGE", msg, 0.95f, isOwnerVerified, AssistantMode.AWAKE)
-        actionBridge?.showOverlay(msg, AssistantMode.AWAKE)
+        val msg = "Message cancel kore diyechi Master."
+        respond(raw, detectedLang, "CANCEL_MESSAGE", msg, 0.95f, isOwnerVerified, AssistantMode.AWAKE, config)
     }
 
-    private fun goToSleep(reasonMsg: String, useBangla: Boolean) {
+    private fun respond(
+        raw: String,
+        lang: String,
+        intent: String,
+        msg: String,
+        confidence: Float,
+        ownerVerified: Boolean,
+        newMode: AssistantMode,
+        config: AuraConfig
+    ) {
+        recordAndEmit(raw, lang, intent, msg, confidence, ownerVerified, newMode)
+        actionBridge?.showOverlay(msg, newMode)
+        if (config.voiceReplyEnabled) {
+            actionBridge?.speak(msg)
+        }
+    }
+
+    private fun goToSleep(reasonMsg: String, speakGoodbye: Boolean) {
+        val config = configProvider()
         draftBuilder.clear()
         targetChatName = ""
         recordAndEmit(
             raw = "(Sleep)",
-            lang = if (useBangla) "bn-BD" else "en-US",
+            lang = "en-US",
             intent = "SLEEP",
             response = reasonMsg,
             confidence = 1f,
             ownerVerified = true,
             newMode = AssistantMode.SLEEP
         )
-        actionBridge?.hideOverlay()
+        if (config.showOverlayWhileSleeping) {
+            actionBridge?.showOverlay(reasonMsg, AssistantMode.SLEEP)
+        } else {
+            actionBridge?.hideOverlay()
+        }
+        if (speakGoodbye) {
+            actionBridge?.speak(reasonMsg)
+        }
     }
 
     private fun recordAndEmit(
@@ -609,13 +672,31 @@ class LocalAiBrain(
         )
     }
 
+    /**
+     * Matches configured wakeName as well as "meo", "mio", "meow", "মিও", "মেও", "aura", "অরা".
+     */
     private fun hearsWakeWord(normalized: String, wakeName: String): Boolean {
-        val wake = wakeName.lowercase(Locale.ROOT).trim().ifEmpty { "aura" }
-        val banglaWakeAliases = if (wake == "aura") listOf("অরা", "ওরা", "aura", "ora") else listOf(wake)
-        val words = normalized.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val configured = wakeName.lowercase(Locale.ROOT).trim().ifEmpty { "meo" }
+        val aliases = buildSet {
+            add(configured)
+            add("meo")
+            add("mio")
+            add("meow")
+            add("mew")
+            add("মিও")
+            add("মেও")
+            add("ম্যাও")
+            add("aura")
+            add("ora")
+            add("অরা")
+            add("ওরা")
+        }
+        if (aliases.any { normalized == it }) return true
+
+        val words = normalized.split(Regex("[\\s,!.?]+")).filter { it.isNotBlank() }
         return words.any { word ->
-            banglaWakeAliases.any { alias ->
-                word == alias || (alias.length >= 4 && TextMatcher.levenshtein(word, alias) <= 1)
+            aliases.any { alias ->
+                word == alias || (alias.length >= 3 && TextMatcher.levenshtein(word, alias) <= 1)
             }
         }
     }
@@ -627,9 +708,13 @@ class LocalAiBrain(
                 text = text.removePrefix(prefix).trim()
             }
         }
-        val targets = listOf(wakeName.lowercase(Locale.ROOT), "aura", "অরা", "ওরা")
+        val targets = listOf(
+            wakeName.lowercase(Locale.ROOT),
+            "meo", "mio", "meow", "mew", "মিও", "মেও", "ম্যাও", "aura", "ora", "অরা", "ওরা"
+        )
         for (target in targets) {
-            if (text.startsWith(target)) {
+            if (text == target) return ""
+            if (text.startsWith("$target ") || text.startsWith("$target,")) {
                 text = text.removePrefix(target).trimStart(',', '.', '!', ' ', '-')
                 break
             }
@@ -665,14 +750,6 @@ class LocalAiBrain(
             if (target.isNotEmpty()) return target
         }
         return null
-    }
-
-    private fun shouldRespondInBangla(raw: String, lang: BrainLanguage): Boolean {
-        return when (lang) {
-            BrainLanguage.BANGLA -> true
-            BrainLanguage.ENGLISH -> false
-            BrainLanguage.BILINGUAL -> TextMatcher.containsBanglaScript(raw)
-        }
     }
 
     private fun capitalizeWake(wake: String): String {
