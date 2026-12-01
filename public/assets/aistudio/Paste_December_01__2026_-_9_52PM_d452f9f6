@@ -1,0 +1,845 @@
+Understood. Most of this is buildable, with two corrections:
+
+1. **Unlocking the phone by voice is not possible.** Android does not let any app unlock the screen. The assistant can lock the phone, and you unlock it with your fingerprint or PIN.
+2. **Speech recognition needs an existing engine.** Writing an offline speech recognizer from scratch is not realistic. I use **Vosk**, an open-source, offline engine that runs on the phone CPU with no internet and no API key. Everything else (the brain, command logic, app control, typing, security) is code you write.
+
+The "brain" is a local command engine, not a large language model. It understands fixed phrases such as "open whatsapp" or "message NAME", with fuzzy matching for mistakes in pronunciation.
+
+## What works
+
+| Your requirement | Possible? | How |
+|---|---|---|
+| No API, no internet | Yes | Vosk runs on-device. The app has no INTERNET permission. |
+| Wake word "hey {name}" | Yes | Vosk listens continuously and checks for the name. |
+| Only the owner's voice works | Yes, but not bank-grade | Vosk speaker verification compares your voiceprint. |
+| Lock phone by voice | Yes | Accessibility service, global lock action. |
+| Unlock phone by voice | **No** | Android forbids it for all apps. |
+| Open allowed apps | Yes | The user chooses which apps the assistant may open. |
+| Write and send a message | Yes | Accessibility service types into the field and taps Send. |
+| Visible "alive" indicator | Yes | Overlay shown only while awake. |
+| Understands any sentence | No | Only the phrases in the command list work. |
+
+## Architecture
+
+```
+Microphone → Vosk (wake word + speaker check + text)
+                 ↓
+            Brain (state machine: SLEEP → AWAKE → COMPOSING → READY_TO_SEND)
+                 ↓
+   AutomationService (Accessibility): open app · lock · type · tap Send · overlay
+```
+
+## Step 1: Project setup
+
+1. In Android Studio, create an **Empty Views Activity** project named `Nova`, package `com.example.nova`, Kotlin.
+2. Replace the dependencies in `app/build.gradle.kts`:
+
+```kotlin
+android {
+    namespace = "com.example.nova"
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "com.example.nova"
+        minSdk = 28            // needed for the lock-screen action
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+}
+
+dependencies {
+    implementation("com.alphacephei:vosk-android:0.3.47@aar")   // check the latest version
+    implementation("net.java.dev.jna:jna:5.13.0@aar")
+}
+```
+
+## Step 2: Download the offline models
+
+From https://alphacephei.com/vosk/models download:
+- **vosk-model-small-en-us-0.15** (speech, about 40 MB). For other languages, pick a small model for your language from the same page.
+- **vosk-model-spk-0.4** (speaker voiceprint, about 13 MB)
+
+Unzip them and place them in the project:
+
+```
+app/src/main/assets/model-en/     ← contents of vosk-model-small-en-us-0.15
+app/src/main/assets/model-spk/    ← contents of vosk-model-spk-0.4
+```
+
+## Step 3: Manifest and accessibility config
+
+**app/src/main/AndroidManifest.xml**
+
+```xml
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- No INTERNET permission: nothing leaves the phone -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <package android:name="com.whatsapp" />
+    </queries>
+
+    <application
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:supportsRtl="true">
+
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".VoiceService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+        <service
+            android:name=".AutomationService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_config" />
+        </service>
+    </application>
+</manifest>
+```
+
+**app/src/main/res/xml/accessibility_config.xml** (create the `xml` folder)
+
+```xml
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/app_name"
+    android:notificationTimeout="100" />
+```
+
+## Step 4: Code
+
+All files go in `app/src/main/java/com/example/nova/`.
+
+### Util.kt
+
+```kotlin
+package com.example.nova
+
+import android.content.Context
+import java.io.File
+
+fun norm(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
+
+/** Levenshtein distance: how many letters differ. Used for fuzzy matching. */
+fun distance(a: String, b: String): Int {
+    val dp = IntArray(b.length + 1) { it }
+    for (i in 1..a.length) {
+        var prev = dp[0]
+        dp[0] = i
+        for (j in 1..b.length) {
+            val tmp = dp[j]
+            dp[j] = minOf(dp[j] + 1, dp[j - 1] + 1, prev + (if (a[i - 1] == b[j - 1]) 0 else 1))
+            prev = tmp
+        }
+    }
+    return dp[b.length]
+}
+
+/** Copies a model folder from assets to internal storage (once). */
+fun copyAssets(ctx: Context, path: String, dest: File) {
+    val children = ctx.assets.list(path) ?: return
+    if (children.isEmpty()) {
+        if (!dest.exists()) ctx.assets.open(path).use { i -> dest.outputStream().use { i.copyTo(it) } }
+        return
+    }
+    dest.mkdirs()
+    for (child in children) copyAssets(ctx, "$path/$child", File(dest, child))
+}
+```
+
+### Store.kt
+
+```kotlin
+package com.example.nova
+
+import android.content.Context
+import kotlin.math.sqrt
+
+/** Saved settings: assistant name, allowed apps, owner voiceprint. */
+object Store {
+    private fun prefs(c: Context) = c.getSharedPreferences("nova", Context.MODE_PRIVATE)
+
+    fun wakeName(c: Context): String = prefs(c).getString("wake", "nova")!!
+    fun setWakeName(c: Context, name: String) =
+        prefs(c).edit().putString("wake", name.trim().lowercase()).apply()
+
+    fun allowedApps(c: Context): Set<String> = prefs(c).getStringSet("apps", emptySet())!!.toSet()
+    fun setAllowedApps(c: Context, apps: Set<String>) =
+        prefs(c).edit().putStringSet("apps", apps).apply()
+
+    fun voiceprint(c: Context): FloatArray? =
+        prefs(c).getString("vp", null)?.split(",")?.map { it.toFloat() }?.toFloatArray()
+    fun saveVoiceprint(c: Context, v: FloatArray) =
+        prefs(c).edit().putString("vp", v.joinToString(",")).apply()
+}
+
+object Voiceprint {
+    const val THRESHOLD = 0.6f   // tune by testing: raise it if strangers get through
+
+    fun average(samples: List<FloatArray>): FloatArray =
+        FloatArray(samples[0].size) { i -> samples.map { it[i] }.average().toFloat() }
+
+    fun matches(v: FloatArray, ref: FloatArray?): Boolean {
+        if (ref == null || ref.size != v.size) return false
+        var dot = 0f; var na = 0f; var nb = 0f
+        for (i in v.indices) {
+            dot += v[i] * ref[i]
+            na += v[i] * v[i]
+            nb += ref[i] * ref[i]
+        }
+        return dot / (sqrt(na) * sqrt(nb)) >= THRESHOLD
+    }
+}
+```
+
+### Brain.kt
+
+```kotlin
+package com.example.nova
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.provider.ContactsContract.CommonDataKinds.Phone
+
+enum class Mode { SLEEP, AWAKE, COMPOSING, READY_TO_SEND }
+
+/** On-device brain: a small state machine plus a rule-based command parser. */
+class Brain(private val ctx: Context) {
+
+    var mode = Mode.SLEEP
+        private set
+
+    private val whatsapp = "com.whatsapp"
+    private val draft = StringBuilder()
+    private var chatName = ""
+    private var lastActivity = 0L
+
+    /** Called for every finished utterance. isOwner = the voice matched the enrolled owner. */
+    fun onSpeech(raw: String, isOwner: Boolean) {
+        val t = raw.lowercase().trim()
+
+        if (mode == Mode.SLEEP) {
+            if (isOwner && hearsWakeName(t)) wake()
+            return
+        }
+        if (!isOwner) return            // only the owner can give commands
+        lastActivity = now()
+
+        when (mode) {
+            Mode.AWAKE -> command(t)
+            Mode.COMPOSING -> composing(raw, t)
+            Mode.READY_TO_SEND -> readyToSend(t)
+            Mode.SLEEP -> Unit
+        }
+    }
+
+    /** Called every second: goes back to sleep after inactivity. */
+    fun tick() {
+        if (mode == Mode.SLEEP) return
+        val limit = if (mode == Mode.AWAKE) 20_000L else 120_000L
+        if (now() - lastActivity > limit) sleep()
+    }
+
+    private fun hearsWakeName(t: String): Boolean {
+        val wake = Store.wakeName(ctx)
+        return t.split(" ").any { w ->
+            w == wake || (wake.length >= 4 && distance(w, wake) == 1)
+        }
+    }
+
+    private fun command(t: String) {
+        when {
+            t == "sleep" || t.startsWith("go to sleep") -> sleep()
+            t.startsWith("unlock") -> say("Android does not allow apps to unlock the phone. Use fingerprint or PIN.")
+            t.startsWith("lock") -> AutomationService.instance?.lockScreen()
+            t.startsWith("open ") -> openApp(t.removePrefix("open "))
+            t.startsWith("send message to ") -> startMessage(t.removePrefix("send message to "))
+            t.startsWith("message ") -> startMessage(t.removePrefix("message "))
+            else -> say("Not understood: $t")
+        }
+    }
+
+    private fun openApp(spoken: String) {
+        val pm = ctx.packageManager
+        val query = norm(spoken)
+        val best = Store.allowedApps(ctx)
+            .mapNotNull { pkg ->
+                runCatching { pkg to norm(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()) }.getOrNull()
+            }
+            .minByOrNull { distance(query, it.second) }
+
+        if (best == null || distance(query, best.second) > 2) {
+            say("'$spoken' is not in the allowed apps")
+            return
+        }
+        AutomationService.instance?.openPackage(best.first)
+    }
+
+    private fun startMessage(spoken: String) {
+        if (whatsapp !in Store.allowedApps(ctx)) {
+            say("Allow WhatsApp in the app list first")
+            return
+        }
+        val (name, number) = findNumber(spoken) ?: run {
+            say("Contact not found: $spoken")
+            return
+        }
+        chatName = name
+        draft.clear()
+        mode = Mode.COMPOSING
+        AutomationService.instance?.openChat(number.filter { it.isDigit() }, whatsapp)
+        say("Chat with $name. Speak your message, then say 'done'.")
+    }
+
+    private fun composing(raw: String, t: String) {
+        when (t) {
+            "cancel" -> cancel()
+            "done", "end message", "finish" -> {
+                val text = draft.toString().trim()
+                if (text.isEmpty()) {
+                    say("Message is empty")
+                    return
+                }
+                AutomationService.instance?.typeText(text)
+                mode = Mode.READY_TO_SEND
+                say("Typing message. Say 'send' or 'cancel'.")
+            }
+            "send" -> say("Say 'done' first, then 'send'.")
+            else -> {
+                if (draft.isNotEmpty()) draft.append(' ')
+                draft.append(raw)
+            }
+        }
+    }
+
+    private fun readyToSend(t: String) {
+        when (t) {
+            "send", "sent", "send it" -> {
+                if (AutomationService.instance?.clickSend() == true) {
+                    say("Message sent to $chatName")
+                    draft.clear()
+                    mode = Mode.AWAKE
+                }
+            }
+            "cancel" -> cancel()
+            else -> say("Say 'send' or 'cancel'")
+        }
+    }
+
+    private fun findNumber(spoken: String): Pair<String, String>? {
+        if (ctx.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
+        val query = norm(spoken)
+        val cursor = ctx.contentResolver.query(
+            Phone.CONTENT_URI, arrayOf(Phone.DISPLAY_NAME, Phone.NUMBER), null, null, null
+        ) ?: return null
+
+        var best: Pair<String, String>? = null
+        var bestDist = Int.MAX_VALUE
+        cursor.use {
+            while (it.moveToNext()) {
+                val name = it.getString(0) ?: continue
+                val d = distance(query, norm(name))
+                if (d < bestDist) {
+                    bestDist = d
+                    best = name to (it.getString(1) ?: "")
+                }
+            }
+        }
+        return if (bestDist <= 2) best else null
+    }
+
+    private fun cancel() {
+        AutomationService.instance?.typeText("")   // clears the field
+        draft.clear()
+        mode = Mode.AWAKE
+        say("Cancelled")
+    }
+
+    private fun wake() {
+        mode = Mode.AWAKE
+        lastActivity = now()
+        say("Nova: listening")
+    }
+
+    private fun sleep() {
+        mode = Mode.SLEEP
+        draft.clear()
+        AutomationService.instance?.hide()
+    }
+
+    private fun say(msg: String) {
+        AutomationService.instance?.show(msg)
+    }
+
+    private fun now() = System.currentTimeMillis()
+}
+```
+
+### VoiceService.kt
+
+```kotlin
+package com.example.nova
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.Log
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.SpeakerModel
+import org.vosk.android.RecognitionListener
+import org.vosk.android.SpeechService
+import java.io.File
+
+/** Always-on foreground service: listens offline, checks the speaker, passes text to Brain. */
+class VoiceService : Service() {
+
+    private val main = Handler(Looper.getMainLooper())
+    private var speech: SpeechService? = null
+    private lateinit var brain: Brain
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            brain.tick()
+            main.postDelayed(this, 1000)
+        }
+    }
+
+    private val listener = object : RecognitionListener {
+        override fun onResult(hypothesis: String?) { handle(hypothesis) }
+        override fun onPartialResult(hypothesis: String?) {}
+        override fun onFinalResult(hypothesis: String?) {}
+        override fun onError(e: Exception?) { Log.e("Nova", "Mic error", e) }
+        override fun onTimeout() {}
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForeground(1, buildNotification())
+        if (speech != null) return START_STICKY
+
+        brain = Brain(this)
+        Thread {
+            copyAssets(this, "model-en", File(filesDir, "model"))
+            copyAssets(this, "model-spk", File(filesDir, "model-spk"))
+            val rec = Recognizer(
+                Model(File(filesDir, "model").path), 16000f,
+                SpeakerModel(File(filesDir, "model-spk").path)
+            )
+            main.post {
+                speech = SpeechService(rec, 16000f).also { it.startListening(listener) }
+                main.post(ticker)
+            }
+        }.start()
+        return START_STICKY
+    }
+
+    private fun handle(json: String?) {
+        val o = JSONObject(json ?: return)
+        val text = o.optString("text").trim()
+        if (text.isEmpty()) return
+
+        val spk = o.optJSONArray("spk")
+        val isOwner = spk != null && Voiceprint.matches(
+            FloatArray(spk.length()) { spk.getDouble(it).toFloat() },
+            Store.voiceprint(this)
+        )
+        main.post { brain.onSpeech(text, isOwner) }
+    }
+
+    private fun buildNotification(): Notification {
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel("nova", "Nova", NotificationManager.IMPORTANCE_LOW))
+        return Notification.Builder(this, "nova")
+            .setContentTitle("Nova is listening for its name")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .build()
+    }
+
+    override fun onDestroy() {
+        main.removeCallbacks(ticker)
+        speech?.shutdown()
+        speech = null
+        AutomationService.instance?.hide()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
+```
+
+### AutomationService.kt
+
+```kotlin
+package com.example.nova
+
+import android.accessibilityservice.AccessibilityService
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.TextView
+
+/** The assistant's hands: open apps, lock, type, tap Send, show the status overlay. */
+class AutomationService : AccessibilityService() {
+
+    companion object {
+        var instance: AutomationService? = null
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private lateinit var wm: WindowManager
+    private var label: TextView? = null
+
+    override fun onServiceConnected() {
+        instance = this
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        label = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xCC1565C0.toInt())
+            setPadding(30, 14, 30, 14)
+            textSize = 14f
+            visibility = View.GONE
+        }
+        wm.addView(
+            label,
+            WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.END
+                y = 120
+            }
+        )
+    }
+
+    // ---------- Overlay ----------
+    fun show(text: String) {
+        main.post { label?.apply { this.text = text; visibility = View.VISIBLE } }
+    }
+
+    fun hide() {
+        main.post { label?.visibility = View.GONE }
+    }
+
+    // ---------- Actions ----------
+    fun lockScreen() {
+        performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+    }
+
+    fun openPackage(pkg: String) {
+        val intent = packageManager.getLaunchIntentForPackage(pkg)
+        if (intent == null) {
+            show("Cannot open app")
+            return
+        }
+        startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        show("Opened ${pkg.substringAfterLast('.')}")
+    }
+
+    fun openChat(number: String, pkg: String) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$number"))
+            .setPackage(pkg)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            show("App not installed")
+        }
+    }
+
+    /** Types the text letter by letter into the focused input field. */
+    fun typeText(text: String) {
+        val root = rootInActiveWindow
+        val field = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+            ?: findNode(root) { it.isEditable }
+        if (field == null) {
+            show("No text field found. Open the chat first.")
+            return
+        }
+        field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        show("Typing...")
+
+        var i = 0
+        val tick = object : Runnable {
+            override fun run() {
+                i++
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text.take(i))
+                }
+                field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                if (i < text.length) main.postDelayed(this, 60)
+                else show("Typing finished. Say 'send'.")
+            }
+        }
+        main.post(tick)
+    }
+
+    /** Finds the Send button and clicks it. */
+    fun clickSend(): Boolean {
+        val root = rootInActiveWindow
+        if (root == null) {
+            show("No window")
+            return false
+        }
+        var node = findNode(root) {
+            it.contentDescription?.toString().equals("Send", ignoreCase = true) ||
+                it.text?.toString().equals("Send", ignoreCase = true)
+        }
+        while (node != null && !node.isClickable) node = node.parent
+        val ok = node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+        show(if (ok) "Sent" else "Send button not found")
+        return ok
+    }
+
+    private fun findNode(n: AccessibilityNodeInfo?, match: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+        if (n == null) return null
+        if (match(n)) return n
+        for (i in 0 until n.childCount) {
+            findNode(n.getChild(i), match)?.let { return it }
+        }
+        return null
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onInterrupt() {}
+
+    override fun onDestroy() {
+        instance = null
+        label?.let { wm.removeView(it) }
+        super.onDestroy()
+    }
+}
+```
+
+### MainActivity.kt (setup screen)
+
+```kotlin
+package com.example.nova
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.provider.Settings
+import android.speech.SpeechRecognizer
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.SpeakerModel
+import org.vosk.android.RecognitionListener
+import org.vosk.android.SpeechService
+import java.io.File
+
+class MainActivity : Activity() {
+
+    private lateinit var info: TextView
+    private lateinit var nameInput: EditText
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        Thread {
+            copyAssets(this, "model-en", File(filesDir, "model"))
+            copyAssets(this, "model-spk", File(filesDir, "model-spk"))
+        }.start()
+
+        nameInput = EditText(this).apply {
+            setText(Store.wakeName(this@MainActivity))
+            hint = "Assistant name"
+        }
+        info = TextView(this)
+
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 40, 40, 40)
+            addView(nameInput)
+            addView(button("1. Save name") {
+                Store.setWakeName(this@MainActivity, nameInput.text.toString())
+                show("Saved. Say '${Store.wakeName(this@MainActivity)}' to wake me.")
+            })
+            addView(button("2. Enable accessibility service") {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            })
+            addView(button("3. Choose allowed apps") { pickApps() })
+            addView(button("4. Record my voice (5 samples)") { enrollVoice() })
+            addView(button("5. Start Nova") { startNova() })
+            addView(info)
+        })
+
+        requestPermissions(
+            arrayOf(
+                Manifest.permission.RECORD_AUDIO,
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.POST_NOTIFICATIONS
+            ), 1
+        )
+    }
+
+    private fun button(label: String, onClick: () -> Unit) =
+        Button(this).apply { text = label; setOnClickListener { onClick() } }
+
+    private fun show(msg: String) {
+        info.text = msg
+    }
+
+    private fun label(pkg: String) =
+        packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+
+    private fun pickApps() {
+        val apps = packageManager.queryIntentActivities(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
+        ).map { it.activityInfo.packageName }.distinct().sortedBy { label(it).lowercase() }
+
+        val allowed = Store.allowedApps(this)
+        val checked = BooleanArray(apps.size) { apps[it] in allowed }
+
+        AlertDialog.Builder(this)
+            .setTitle("Apps Nova may use")
+            .setMultiChoiceItems(apps.map { label(it) }.toTypedArray(), checked) { _, i, on ->
+                checked[i] = on
+            }
+            .setPositiveButton("Save") { _, _ ->
+                Store.setAllowedApps(this, apps.filterIndexed { i, _ -> checked[i] }.toSet())
+                show("Allowed apps saved")
+            }
+            .show()
+    }
+
+    /** Records 5 samples of your voice and stores the averaged voiceprint. */
+    private fun enrollVoice() {
+        stopService(Intent(this, VoiceService::class.java))
+        show("Speak 5 full sentences, 3 to 5 seconds each...")
+
+        Thread {
+            val rec = Recognizer(
+                Model(File(filesDir, "model").path), 16000f,
+                SpeakerModel(File(filesDir, "model-spk").path)
+            )
+            val service = SpeechService(rec, 16000f)
+            val samples = mutableListOf<FloatArray>()
+
+            service.startListening(object : RecognitionListener {
+                override fun onResult(hypothesis: String?) {
+                    val spk = JSONObject(hypothesis ?: return).optJSONArray("spk") ?: return
+                    samples.add(FloatArray(spk.length()) { spk.getDouble(it).toFloat() })
+                    runOnUiThread { show("Sample ${samples.size}/5") }
+                    if (samples.size == 5) {
+                        Store.saveVoiceprint(this@MainActivity, Voiceprint.average(samples))
+                        service.stop()
+                        service.shutdown()
+                        runOnUiThread { show("Voice saved. Now choose apps and start Nova.") }
+                    }
+                }
+                override fun onPartialResult(hypothesis: String?) {}
+                override fun onFinalResult(hypothesis: String?) {}
+                override fun onError(e: Exception?) { runOnUiThread { show("Error: ${e?.message}") } }
+                override fun onTimeout() {}
+            })
+        }.start()
+    }
+
+    private fun startNova() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            show("Allow microphone first")
+            return
+        }
+        if (Store.voiceprint(this) == null) {
+            show("Record your voice first (step 4)")
+            return
+        }
+        startForegroundService(Intent(this, VoiceService::class.java))
+        show("Nova is running. Say '${Store.wakeName(this)}' to wake it.")
+    }
+}
+```
+
+Remove the unused `import android.speech.SpeechRecognizer` line from MainActivity if your IDE flags it. It does no harm, but it is not needed.
+
+## Step 5: Setup on the phone
+
+1. Install the app and open it.
+2. Tap **1. Save name** (for example "nova").
+3. Tap **2**, open *Downloaded apps* or *Installed apps*, select **Nova**, and turn it on. On Android 13 and newer, sideloaded apps are blocked by default. If this happens, open *Settings → Apps → Nova → ⋮ → Allow restricted settings*, then enable the accessibility service again.
+4. Tap **3** and select the apps Nova may use (WhatsApp, Telegram, and so on). Apps you don't select cannot be opened.
+5. Tap **4** and speak five full sentences. The app saves your voiceprint.
+6. Tap **5 Start Nova**. A notification appears, and the assistant listens offline.
+
+## How you use it
+
+```
+You:   "hey nova"           → overlay: "Nova: listening"
+You:   "open telegram"      → Telegram opens
+You:   "message test-v1"    → WhatsApp chat with the contact opens
+You:   "I will be late"     → added to the draft
+You:   "done"               → text is typed, letter by letter
+You:   "send"               → Send button is tapped → "Message sent to test-v1"
+You:   "go to sleep"        → overlay hides, assistant sleeps
+```
+
+Other commands: `lock`, `cancel`, `sleep`. Saying `unlock` gets a reminder that Android does not allow it.
+
+If you stay silent for 20 seconds while awake, Nova sleeps. While composing a message, it waits 2 minutes.
+
+## Limits and security notes
+
+- **Phone must be unlocked.** While the screen is locked, Android prevents apps from opening other apps or typing. Unlock it yourself first.
+- **Voice security is convenience-grade.** The speaker check can be fooled by a good recording or a similar voice. Do not use it for banking or to protect sensitive data. Raise `Voiceprint.THRESHOLD` (for example to 0.7) if strangers get through, and lower it if your own voice is rejected.
+- **Typing and sending depend on the app.** Accessibility typing works in most chat apps, but some apps (banking, apps that mark their screens as secure) block it.
+- **The Send step is your confirmation.** The assistant never sends a message until you say "send", so mistakes are caught before they go out.
+- **Accessibility is powerful.** Only enable it for an app you trust, and only the apps you allowed can be opened.
+- **Battery use.** The microphone runs continuously. The small Vosk models are light on CPU, but expect some battery use.
+- **Wake name.** Choose a name that is not a common word. Speech engines can confuse short or common names.
+
+## Next step (optional)
+
+Once this works, you can make the brain understand free-form speech by adding a small on-device language model (for example, llama.cpp through JNI). It would turn any sentence into one of the same actions (open, lock, message, send). The Android side in this project stays the same. updat it the display over icon show a cute gir anime charachter  desgin clymorphisom . over icon characther choice make 1 to3 and securitry adding owner  voice  nedd to phone password and import app control which apk this control using voice . a apk start option  local ai brain language select bangla and english voice command  

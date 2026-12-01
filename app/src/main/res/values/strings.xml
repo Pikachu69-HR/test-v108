@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Meo</string>
+    <string name="assistant_default_name">Aura</string>
+    <string name="accessibility_service_description">Aura Companion uses Accessibility to open your approved apps, lock the screen on voice command, type dictated messages, and display the floating Aura character overlay.</string>
+    <string name="voice_channel_name">Aura Voice Listener</string>
+    <string name="voice_channel_desc">Keeps Aura listening offline in the background for your wake name and commands.</string>
+</resources>

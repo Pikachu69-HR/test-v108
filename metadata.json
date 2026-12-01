@@ -1,0 +1,6 @@
+{
+  "name": "Meo",
+  "description": "Aura — an offline-first bilingual (Bangla & English) voice companion with claymorphic anime overlays, voiceprint & phone password security, and voice APK control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
