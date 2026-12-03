@@ -141,8 +141,31 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
                 AutomationService.instance?.typeTextSmoothly(text)
             }
 
+            override fun readFocusedInputText(): String {
+                return AutomationService.instance?.readFocusedInputText().orEmpty()
+            }
+
             override fun clickSend(): Boolean {
                 return AutomationService.instance?.clickSend() ?: false
+            }
+
+            override fun placePhoneCall(phoneNumber: String): Boolean {
+                val automation = AutomationService.instance
+                if (automation != null) {
+                    return automation.placePhoneCall(phoneNumber)
+                }
+                val cleaned = phoneNumber.filter { it.isDigit() || it == '+' }
+                if (cleaned.isEmpty()) return false
+                val hasCallPerm = appContext.checkSelfPermission(android.Manifest.permission.CALL_PHONE) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
+                val action = if (hasCallPerm) Intent.ACTION_CALL else Intent.ACTION_DIAL
+                val intent = Intent(action, android.net.Uri.parse("tel:$cleaned")).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                return runCatching {
+                    appContext.startActivity(intent)
+                    true
+                }.getOrDefault(false)
             }
 
             override fun extractVisibleScreenText(): String {

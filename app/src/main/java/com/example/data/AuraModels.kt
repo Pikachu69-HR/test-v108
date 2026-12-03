@@ -162,8 +162,15 @@ enum class AssistantMode(val labelEn: String, val labelBn: String) {
     SLEEP("Sleeping", "ঘুমাচ্ছে"),
     AWAKE("Alive & Listening", "শুনছে"),
     COMPOSING("Drafting Message", "মেসেজ লিখছে"),
-    READY_TO_SEND("Ready to Send", "পাঠাতে প্রস্তুত")
+    READY_TO_SEND("Ready to Send", "পাঠাতে প্রস্তুত"),
+    CHOOSING_CALL_CONTACT("Choosing Contact", "কন্ট্যাক্ট বাছাই"),
+    CONFIRMING_CALL("Confirm Call", "কল নিশ্চিতকরণ")
 }
+
+data class ContactCandidate(
+    val displayName: String,
+    val phoneNumber: String
+)
 
 data class ControlledAppInfo(
     val packageName: String,

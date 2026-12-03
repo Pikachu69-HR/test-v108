@@ -61,6 +61,8 @@ object ResponseToneAnalyzer {
             "SEND_MESSAGE",
             "FINISH_DRAFT",
             "START_MESSAGE",
+            "TYPE_MESSAGE",
+            "CALL_PLACED",
             "QUERY_BATTERY" -> return ToneDecision(CharacterEmotion.HAPPY, "Cheerful • Happy")
 
             "UNDERSTAND_SCREEN_TEXT",
@@ -69,10 +71,13 @@ object ResponseToneAnalyzer {
             "UNKNOWN",
             "CONTACT_NOT_FOUND",
             "DRAFT_EMPTY",
-            "NEED_DONE_FIRST" -> return ToneDecision(CharacterEmotion.THINKING, "Thoughtful • Thinking")
+            "NEED_DONE_FIRST",
+            "READ_DRAFT",
+            "CALL_DISAMBIGUATE" -> return ToneDecision(CharacterEmotion.THINKING, "Thoughtful • Thinking")
 
             "APPEND_DRAFT",
-            "AWAIT_SEND_CONFIRM" -> return ToneDecision(CharacterEmotion.LISTENING, "Attentive • Listening")
+            "AWAIT_SEND_CONFIRM",
+            "CALL_CONFIRM" -> return ToneDecision(CharacterEmotion.LISTENING, "Attentive • Listening")
 
             "VOICEPRINT_DENIED",
             "OWNER_GATE_BLOCKED",
@@ -81,6 +86,17 @@ object ResponseToneAnalyzer {
             "OPEN_APP_NONE_ALLOWED",
             "UNLOCK_POLICY_INFO",
             "MESSAGE_BLOCKED" -> return ToneDecision(CharacterEmotion.SHY_ALERT, "Bashful • Security Alert")
+
+            "ASK_IS_TYPING",
+            "CLEAR_DRAFT",
+            "CALL_CANCELLED" -> {
+                val isYes = responseText.equals("Yes", ignoreCase = true) || responseText.startsWith("Yes", ignoreCase = true)
+                return if (isYes) {
+                    ToneDecision(CharacterEmotion.HAPPY, "Cheerful • Confirmed")
+                } else {
+                    ToneDecision(CharacterEmotion.IDLE_AWAKE, "Calm • Ready")
+                }
+            }
         }
 
         // 2. Fallback linguistic tone inspection on response text & confidence

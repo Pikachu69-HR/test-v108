@@ -6,13 +6,13 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -78,7 +78,7 @@ import com.example.ui.screens.SecurityScreen
 import com.example.ui.theme.LocalClayPalette
 import com.example.ui.theme.MeoTheme
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private val viewModel: AuraViewModel by viewModels()
 
@@ -114,7 +114,7 @@ private enum class MeoTab(
 @Composable
 private fun MeoAppRoot(viewModel: AuraViewModel) {
     val context = LocalContext.current
-    val activity = context as? Activity
+    val activity = context as? FragmentActivity
     val config by viewModel.config.collectAsStateWithLifecycle()
     val brain by viewModel.brainSnapshot.collectAsStateWithLifecycle()
     val serviceStatus by viewModel.serviceStatus.collectAsStateWithLifecycle()
@@ -151,6 +151,7 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
         val perms = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             add(Manifest.permission.READ_CONTACTS)
+            add(Manifest.permission.CALL_PHONE)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
@@ -204,6 +205,7 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
         val perms = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             add(Manifest.permission.READ_CONTACTS)
+            add(Manifest.permission.CALL_PHONE)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
@@ -220,7 +222,7 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
             if (intent != null) {
                 securityPasswordLauncher.launch(intent)
             } else {
-                viewModel.markOwnerIdentityVerified()
+                viewModel.showToast("No device lock or biometric configured. You can disable biometrics or set an App PIN.")
             }
         }
         if (activity != null && viewModel.securityManager.canUseNativeBiometricPrompt()) {
@@ -233,7 +235,12 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
                 onError = { err -> viewModel.showToast(err) }
             )
         } else {
-            fallbackKeyguard()
+            val bioStatus = permissions.biometricStatusMessage
+            if (bioStatus.isNotBlank() && !permissions.isDeviceSecure) {
+                viewModel.showToast(bioStatus)
+            } else {
+                fallbackKeyguard()
+            }
         }
     }
 
@@ -409,6 +416,11 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
                                 onCharacterTap = viewModel::reactToCharacterTap,
                                 onSelectLanguage = viewModel::setBrainLanguage,
                                 onSubmitCommand = viewModel::submitTextCommand,
+                                onSelectCallCandidate = viewModel::selectCallCandidate,
+                                onConfirmPendingCall = viewModel::confirmPendingCall,
+                                onClearDraft = viewModel::clearDraftAndPending,
+                                onReadDraftAloud = viewModel::readCurrentDraftAloud,
+                                onSendDraftNow = viewModel::sendCurrentDraftNow,
                                 onTestBanglaVoice = { viewModel.testVoiceProfile(config.voiceProfile, bangla = true) },
                                 onTestEnglishVoice = { viewModel.testVoiceProfile(config.voiceProfile, bangla = false) },
                                 onOpenTtsSettings = openTtsSettings,

@@ -30,7 +30,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
@@ -69,6 +72,7 @@ import com.example.data.AuraConfig
 import com.example.data.BrainLanguage
 import com.example.data.BrainLogEntry
 import com.example.data.CharacterEmotion
+import com.example.data.ContactCandidate
 import com.example.service.VoiceServiceStatus
 import com.example.ui.PermissionsSnapshot
 import com.example.ui.character.Live3DAnimeCharacter
@@ -94,6 +98,11 @@ fun HomeScreen(
     onCharacterTap: () -> Unit,
     onSelectLanguage: (BrainLanguage) -> Unit,
     onSubmitCommand: (String) -> Unit,
+    onSelectCallCandidate: (ContactCandidate) -> Unit,
+    onConfirmPendingCall: (Boolean) -> Unit,
+    onClearDraft: () -> Unit,
+    onReadDraftAloud: () -> Unit,
+    onSendDraftNow: () -> Unit,
     onTestBanglaVoice: () -> Unit,
     onTestEnglishVoice: () -> Unit,
     onOpenTtsSettings: () -> Unit,
@@ -114,14 +123,16 @@ fun HomeScreen(
     val quickChips = remember(config.wakeName) {
         val wake = config.wakeName.replaceFirstChar { it.uppercase() }
         listOf(
+            "Open WhatsApp",
+            "Call Ali",
+            "Type I will be late",
+            "Are you typing the message?",
+            "What are you typing?",
+            "Sent",
+            "Clear",
             "Hey $wake",
             "হেই মিও",
-            "Read screen",
-            "স্ক্রিন পড়ো",
-            "Open WhatsApp",
-            "হোয়াটসঅ্যাপ খোলো",
-            "ব্যাটারি কত",
-            "ঘুমাও"
+            "Read screen"
         )
     }
 
@@ -502,6 +513,148 @@ fun HomeScreen(
             }
         }
 
+        // 3b. Active Step-by-Step Voice Call / Draft Control Card
+        if (brain.pendingCallContact != null || brain.callCandidates.isNotEmpty() || brain.isDraftTyped) {
+            item {
+                ClayCard(accentGlow = character.accentColor) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (brain.pendingCallContact != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Rounded.Call, contentDescription = null, tint = ClaySuccess)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Call ${brain.pendingCallContact.displayName}?",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    Text(
+                                        text = "${brain.pendingCallContact.phoneNumber} • Say 'Yes' or 'No'",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                ClayButton(
+                                    onClick = { onConfirmPendingCall(true) },
+                                    containerColor = ClaySuccess,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("confirm_call_yes_button")
+                                ) {
+                                    Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Yes, Call")
+                                }
+                                ClayButton(
+                                    onClick = { onConfirmPendingCall(false) },
+                                    containerColor = ClayError,
+                                    modifier = Modifier
+                                        .weight(0.8f)
+                                        .testTag("confirm_call_no_button")
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("No")
+                                }
+                            }
+                        }
+
+                        if (brain.callCandidates.isNotEmpty()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Rounded.Call, contentDescription = null, tint = character.accentColor)
+                                Text(
+                                    text = "Multiple Matches • Say Name or Number",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                            brain.callCandidates.forEachIndexed { idx, candidate ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(LocalClayPalette.current.surface)
+                                        .border(1.dp, character.accentColor.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                                        .clickable { onSelectCallCandidate(candidate) }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                                        .testTag("call_candidate_$idx"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("${idx + 1}. ${candidate.displayName}", style = MaterialTheme.typography.titleSmall)
+                                        Text(
+                                            text = candidate.phoneNumber,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    ClayPillBadge(text = "Select", accentColor = character.accentColor, leadingDot = false)
+                                }
+                            }
+                        }
+
+                        if (brain.isDraftTyped) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Rounded.EditNote, contentDescription = null, tint = character.accentColor)
+                                Text(
+                                    text = "Current Message Draft",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                            Text(
+                                text = "\"${brain.draftMessage}\"",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(LocalClayPalette.current.surface)
+                                    .padding(12.dp)
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                ClayButton(
+                                    onClick = onReadDraftAloud,
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Read Aloud", style = MaterialTheme.typography.labelMedium)
+                                }
+                                ClayButton(
+                                    onClick = onSendDraftNow,
+                                    containerColor = ClaySuccess,
+                                    modifier = Modifier.weight(0.9f)
+                                ) {
+                                    Text("Sent", style = MaterialTheme.typography.labelMedium)
+                                }
+                                ClayButton(
+                                    onClick = onClearDraft,
+                                    containerColor = ClayError,
+                                    modifier = Modifier.weight(0.8f)
+                                ) {
+                                    Text("Clear", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 4. Local AI Brain Live Console
         item {
             ClayCard(accentGlow = character.accentColor) {
@@ -517,11 +670,11 @@ fun HomeScreen(
                         )
                         Column {
                             Text(
-                                text = "Local AI Brain Console",
+                                text = "Voice Control & AI Console",
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = "Test pure বাংলা or English phrases & watch Meo react and talk",
+                                text = "Try step-by-step: Open WhatsApp • Call Ali • Type message • Sent • Clear",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -560,7 +713,7 @@ fun HomeScreen(
                         OutlinedTextField(
                             value = commandInput,
                             onValueChange = { commandInput = it },
-                            placeholder = { Text("Type 'হেই মিও', 'Hey Meo', 'read screen'...") },
+                            placeholder = { Text("Say or type: 'Open WhatsApp', 'Call Ali', 'Type I will be late'...") },
                             singleLine = true,
                             shape = RoundedCornerShape(20.dp),
                             colors = OutlinedTextFieldDefaults.colors(

@@ -14,9 +14,11 @@ import com.example.data.AuraCharacter
 import com.example.data.AuraConfig
 import com.example.data.BrainLanguage
 import com.example.data.CharacterEmotion
+import com.example.data.ContactCandidate
 import com.example.data.ControlledAppInfo
 import com.example.data.VoiceProfile
 import com.example.security.AudioVoiceprintEngine
+import com.example.security.BiometricAvailability
 import com.example.service.AuraRuntimeCoordinator
 import com.example.service.AutomationService
 import com.example.service.VoiceServiceStatus
@@ -39,9 +41,12 @@ data class EnrollmentUiState(
 data class PermissionsSnapshot(
     val hasMic: Boolean = false,
     val hasContacts: Boolean = false,
+    val hasCallPhone: Boolean = false,
     val hasNotifications: Boolean = true,
     val isAccessibilityEnabled: Boolean = false,
-    val isDeviceSecure: Boolean = false
+    val isDeviceSecure: Boolean = false,
+    val isBiometricReady: Boolean = false,
+    val biometricStatusMessage: String = "Checking biometric support..."
 )
 
 class AuraViewModel(application: Application) : AndroidViewModel(application) {
@@ -86,18 +91,28 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         val ctx = getApplication<Application>()
         val hasMic = ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val hasContacts = ctx.checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+        val hasCallPhone = ctx.checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
         val hasNotifs = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         } else {
             true
         }
         val accEnabled = isAccessibilityServiceEnabled(ctx)
+        val bioCheck = securityManager.checkBiometricSupport()
+        val bioReady = bioCheck is BiometricAvailability.Available
+        val bioMsg = when (bioCheck) {
+            BiometricAvailability.Available -> "Biometric sensor & permission ready"
+            is BiometricAvailability.Unavailable -> bioCheck.reason
+        }
         _permissions.value = PermissionsSnapshot(
             hasMic = hasMic,
             hasContacts = hasContacts,
+            hasCallPhone = hasCallPhone,
             hasNotifications = hasNotifs,
             isAccessibilityEnabled = accEnabled || AutomationService.instance != null,
-            isDeviceSecure = securityManager.isPhonePasswordConfigured()
+            isDeviceSecure = securityManager.isPhonePasswordConfigured(),
+            isBiometricReady = bioReady,
+            biometricStatusMessage = bioMsg
         )
     }
 
@@ -214,7 +229,37 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
 
     fun submitTextCommand(commandText: String) {
         if (commandText.isBlank()) return
-        coordinator.brain.processSpeechAsync(commandText, isOwnerVerified = true)
+        coordinator.brain.processSpeechAsync(commandText, isOwnerVerified = true, fromConsole = true)
+    }
+
+    fun selectCallCandidate(candidate: ContactCandidate) {
+        viewModelScope.launch {
+            coordinator.brain.selectCallCandidate(candidate)
+        }
+    }
+
+    fun confirmPendingCall(confirm: Boolean) {
+        viewModelScope.launch {
+            coordinator.brain.confirmPendingCall(confirm)
+        }
+    }
+
+    fun clearDraftAndPending() {
+        viewModelScope.launch {
+            coordinator.brain.clearDraftAndPending()
+        }
+    }
+
+    fun readCurrentDraftAloud() {
+        viewModelScope.launch {
+            coordinator.brain.readCurrentDraftAloud()
+        }
+    }
+
+    fun sendCurrentDraftNow() {
+        viewModelScope.launch {
+            coordinator.brain.sendCurrentDraftNow()
+        }
     }
 
     fun toggleControlledApk(apk: InstalledApkItem) {

@@ -1,9 +1,11 @@
 package com.example.service
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -338,13 +340,41 @@ class AutomationService : AccessibilityService() {
         }
     }
 
+    fun placePhoneCall(phoneNumber: String): Boolean {
+        val cleaned = phoneNumber.filter { it.isDigit() || it == '+' }
+        if (cleaned.isEmpty()) return false
+        val hasCallPerm = checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+        val action = if (hasCallPerm) Intent.ACTION_CALL else Intent.ACTION_DIAL
+        val intent = Intent(action, Uri.parse("tel:$cleaned")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun readFocusedInputText(): String {
+        val root = rootInActiveWindow ?: return ""
+        val field = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf {
+            it.isEditable || it.className?.toString()?.contains("EditText", ignoreCase = true) == true
+        } ?: findNode(root) {
+            it.isEditable || it.className?.toString()?.contains("EditText", ignoreCase = true) == true
+        } ?: return ""
+        val txt = field.text?.toString()?.trim().orEmpty()
+        val hint = field.hintText?.toString()?.trim().orEmpty()
+        return if (txt.isNotEmpty() && txt != hint) txt else ""
+    }
+
     fun typeTextSmoothly(text: String) {
         typingJob?.cancel()
         typingJob = serviceScope.launch {
             val root = rootInActiveWindow ?: return@launch
-            val field = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
-                ?: findNode(root) { it.isEditable }
-                ?: return@launch
+            val field = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf {
+                it.isEditable || it.className?.toString()?.contains("EditText", ignoreCase = true) == true
+            } ?: findNode(root) {
+                it.isEditable || it.className?.toString()?.contains("EditText", ignoreCase = true) == true
+            } ?: return@launch
 
             field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             if (text.isEmpty()) {
@@ -365,7 +395,7 @@ class AutomationService : AccessibilityService() {
                     )
                 }
                 field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                delay(35L)
+                delay(28L)
                 if (i >= text.length) break
                 i += step
             }
@@ -379,9 +409,14 @@ class AutomationService : AccessibilityService() {
     fun clickSend(): Boolean {
         val root = rootInActiveWindow ?: return false
         var node = findNode(root) {
-            it.contentDescription?.toString().equals("Send", ignoreCase = true) ||
-                it.text?.toString().equals("Send", ignoreCase = true) ||
-                it.contentDescription?.toString()?.contains("পাঠান") == true
+            val resId = it.viewIdResourceName?.lowercase().orEmpty()
+            val desc = it.contentDescription?.toString()?.trim().orEmpty()
+            val txt = it.text?.toString()?.trim().orEmpty()
+            resId.endsWith(":id/send") ||
+                resId.endsWith(":id/send_button") ||
+                desc.equals("Send", ignoreCase = true) ||
+                txt.equals("Send", ignoreCase = true) ||
+                desc.contains("পাঠান")
         }
         while (node != null && !node.isClickable) {
             node = node.parent

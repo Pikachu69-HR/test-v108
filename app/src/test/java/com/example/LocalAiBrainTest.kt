@@ -94,6 +94,30 @@ class LocalAiBrainTest {
             resultingMode = AssistantMode.SLEEP
         )
         assertEquals(CharacterEmotion.SLEEPING, sleeping.emotion)
+
+        val callConfirm = ResponseToneAnalyzer.analyze(
+            intent = "CALL_CONFIRM",
+            responseText = "Call Ali, yes or no?",
+            confidence = 0.98f,
+            resultingMode = AssistantMode.CONFIRMING_CALL
+        )
+        assertEquals(CharacterEmotion.LISTENING, callConfirm.emotion)
+
+        val isTypingYes = ResponseToneAnalyzer.analyze(
+            intent = "ASK_IS_TYPING",
+            responseText = "Yes",
+            confidence = 0.99f,
+            resultingMode = AssistantMode.READY_TO_SEND
+        )
+        assertEquals(CharacterEmotion.HAPPY, isTypingYes.emotion)
+
+        val isTypingNo = ResponseToneAnalyzer.analyze(
+            intent = "ASK_IS_TYPING",
+            responseText = "No",
+            confidence = 0.99f,
+            resultingMode = AssistantMode.AWAKE
+        )
+        assertEquals(CharacterEmotion.IDLE_AWAKE, isTypingNo.emotion)
     }
 
     @Test

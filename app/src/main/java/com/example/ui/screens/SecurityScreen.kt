@@ -125,8 +125,9 @@ fun SecurityScreen(
                     Text(
                         text = when {
                             config.isOwnerIdentityVerified -> "Your fingerprint / phone password is verified and saved permanently. You will not be asked to verify again."
-                            permissions.isDeviceSecure -> "Verify your fingerprint or phone password once—Meo will store it securely so you never need to repeat it."
-                            else -> "Set an App Security PIN once—Meo stores your verification so you won't be prompted again."
+                            permissions.isBiometricReady -> "Verify your fingerprint once—Meo will store it securely so you never need to repeat it."
+                            permissions.isDeviceSecure -> "${permissions.biometricStatusMessage} You can use your device PIN/password or App PIN instead."
+                            else -> "${permissions.biometricStatusMessage} Set an App Security PIN once or turn off the gate below—voice assistant works without biometrics."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -139,7 +140,7 @@ fun SecurityScreen(
                         if (!effectiveUnlocked) {
                             ClayButton(
                                 onClick = {
-                                    if (permissions.isDeviceSecure) {
+                                    if (permissions.isBiometricReady || permissions.isDeviceSecure) {
                                         onRequestFingerprintOrPasswordUnlock()
                                     } else if (config.appPinHash != null) {
                                         showVerifyPinDialog = true
@@ -155,7 +156,11 @@ fun SecurityScreen(
                                 Icon(Icons.Rounded.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = if (permissions.isDeviceSecure) "Verify Fingerprint Once" else "Enter App PIN",
+                                    text = when {
+                                        permissions.isBiometricReady -> "Verify Fingerprint Once"
+                                        permissions.isDeviceSecure -> "Verify Phone Password"
+                                        else -> "Set / Enter App PIN"
+                                    },
                                     style = MaterialTheme.typography.labelLarge
                                 )
                             }
