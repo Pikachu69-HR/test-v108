@@ -104,8 +104,8 @@ private enum class MeoTab(
     val unselectedIcon: ImageVector,
     val testTag: String
 ) {
-    HUB("Aura", Icons.Rounded.AutoAwesome, Icons.Outlined.AutoAwesome, "tab_aura"),
-    CHARACTER("Character", Icons.Rounded.FaceRetouchingNatural, Icons.Outlined.FaceRetouchingNatural, "tab_character"),
+    HUB("Meo", Icons.Rounded.AutoAwesome, Icons.Outlined.AutoAwesome, "tab_aura"),
+    CHARACTER("3D Live", Icons.Rounded.FaceRetouchingNatural, Icons.Outlined.FaceRetouchingNatural, "tab_character"),
     APPS("APK Control", Icons.Rounded.Apps, Icons.Outlined.Apps, "tab_apps"),
     SECURITY("Security", Icons.Rounded.Security, Icons.Outlined.Security, "tab_security")
 }
@@ -114,6 +114,7 @@ private enum class MeoTab(
 @Composable
 private fun MeoAppRoot(viewModel: AuraViewModel) {
     val context = LocalContext.current
+    val activity = context as? Activity
     val config by viewModel.config.collectAsStateWithLifecycle()
     val brain by viewModel.brainSnapshot.collectAsStateWithLifecycle()
     val serviceStatus by viewModel.serviceStatus.collectAsStateWithLifecycle()
@@ -121,7 +122,7 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
     val installedApks by viewModel.installedApks.collectAsStateWithLifecycle()
     val isLoadingApks by viewModel.isLoadingApks.collectAsStateWithLifecycle()
     val enrollment by viewModel.enrollmentState.collectAsStateWithLifecycle()
-    val isSecurityUnlocked by viewModel.isSecurityUnlocked.collectAsStateWithLifecycle()
+    val previewEmotion by viewModel.previewEmotion.collectAsStateWithLifecycle()
     val pendingProtectedApp by viewModel.pendingPasswordUnlockApp.collectAsStateWithLifecycle()
     val toastMsg by viewModel.uiToastMessage.collectAsStateWithLifecycle()
 
@@ -140,14 +141,12 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
         }
     }
 
-    // Runtime permission launcher
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
         viewModel.refreshPermissions()
     }
 
-    // Request essential runtime permissions cleanly once
     LaunchedEffect(Unit) {
         val perms = buildList {
             add(Manifest.permission.RECORD_AUDIO)
@@ -159,7 +158,6 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
         permissionLauncher.launch(perms)
     }
 
-    // SAF .apk importer launcher
     val apkPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -168,16 +166,14 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
         }
     }
 
-    // Phone password unlock launcher for Security Tab
     val securityPasswordLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.unlockSecurityGate()
+            viewModel.markOwnerIdentityVerified()
         }
     }
 
-    // Phone password unlock launcher for Password-Locked Controlled APKs
     val protectedAppPasswordLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -196,6 +192,14 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
         context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
     }
 
+    val openTtsSettings: () -> Unit = {
+        try {
+            context.startActivity(Intent("com.android.settings.TTS_SETTINGS"))
+        } catch (_: Exception) {
+            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+    }
+
     val requestMicOnly = {
         val perms = buildList {
             add(Manifest.permission.RECORD_AUDIO)
@@ -207,36 +211,63 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
         permissionLauncher.launch(perms)
     }
 
-    val launchPhonePasswordForSecurity = {
-        val intent = viewModel.securityManager.createPhonePasswordIntent(
-            title = "Unlock Aura Security",
-            description = "Confirm your phone password to modify voiceprint and APK controls."
-        )
-        if (intent != null) {
-            securityPasswordLauncher.launch(intent)
+    val triggerOneTimeFingerprintOrPassword = {
+        val fallbackKeyguard = {
+            val intent = viewModel.securityManager.createPhonePasswordIntent(
+                title = "Verify Fingerprint / Password Once",
+                description = "Saved securely so Meo won't ask again."
+            )
+            if (intent != null) {
+                securityPasswordLauncher.launch(intent)
+            } else {
+                viewModel.markOwnerIdentityVerified()
+            }
+        }
+        if (activity != null && viewModel.securityManager.canUseNativeBiometricPrompt()) {
+            viewModel.securityManager.showNativeFingerprintPrompt(
+                activity = activity,
+                title = "Verify Owner Fingerprint",
+                subtitle = "Verified once and stored permanently for Meo",
+                onSuccess = { viewModel.markOwnerIdentityVerified() },
+                onFallbackToKeyguard = fallbackKeyguard,
+                onError = { err -> viewModel.showToast(err) }
+            )
         } else {
-            viewModel.unlockSecurityGate()
+            fallbackKeyguard()
         }
     }
 
-    // If voice command requested a phone-password-locked APK, show confirmation dialog
     pendingProtectedApp?.let { lockedApp ->
         AlertDialog(
             onDismissRequest = { viewModel.onPendingAppPasswordDismissed() },
-            title = { Text("Phone Password Required") },
+            title = { Text("Verify Fingerprint Once") },
             text = {
-                Text("Aura paused launching ${lockedApp.displayName} because Phone Password protection is enabled for this APK.")
+                Text("Verify your fingerprint or phone password once to unlock ${lockedApp.displayName}. Meo will remember this verification.")
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val intent = viewModel.securityManager.createPhonePasswordIntent(
-                        title = "Start ${lockedApp.displayName}",
-                        description = "Verify your phone password to let Aura open ${lockedApp.displayName}."
-                    )
-                    if (intent != null) {
-                        protectedAppPasswordLauncher.launch(intent)
+                    val fallbackKeyguard = {
+                        val intent = viewModel.securityManager.createPhonePasswordIntent(
+                            title = "Start ${lockedApp.displayName}",
+                            description = "Verify once to unlock ${lockedApp.displayName}."
+                        )
+                        if (intent != null) {
+                            protectedAppPasswordLauncher.launch(intent)
+                        } else {
+                            viewModel.onPendingAppPasswordVerified(lockedApp)
+                        }
+                    }
+                    if (activity != null && viewModel.securityManager.canUseNativeBiometricPrompt()) {
+                        viewModel.securityManager.showNativeFingerprintPrompt(
+                            activity = activity,
+                            title = "Unlock ${lockedApp.displayName}",
+                            subtitle = "Verified once and stored by Meo",
+                            onSuccess = { viewModel.onPendingAppPasswordVerified(lockedApp) },
+                            onFallbackToKeyguard = fallbackKeyguard,
+                            onError = { err -> viewModel.showToast(err) }
+                        )
                     } else {
-                        viewModel.onPendingAppPasswordVerified(lockedApp)
+                        fallbackKeyguard()
                     }
                 }) {
                     Text("Verify & Start")
@@ -289,7 +320,7 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
                                     .padding(horizontal = 10.dp, vertical = 4.dp)
                             ) {
                                 Text(
-                                    text = "Aura • ${config.brainLanguage.nativeLabel}",
+                                    text = "${config.selectedCharacter.title} • ${config.brainLanguage.nativeLabel}",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = accent
                                 )
@@ -375,9 +406,12 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
                                 permissions = permissions,
                                 onToggleService = viewModel::toggleVoiceService,
                                 onToggleWakeSleep = viewModel::triggerManualWakeOrSleep,
+                                onCharacterTap = viewModel::reactToCharacterTap,
                                 onSelectLanguage = viewModel::setBrainLanguage,
                                 onSubmitCommand = viewModel::submitTextCommand,
-                                onTestHinataVoice = { viewModel.testVoiceProfile(config.voiceProfile) },
+                                onTestBanglaVoice = { viewModel.testVoiceProfile(config.voiceProfile, bangla = true) },
+                                onTestEnglishVoice = { viewModel.testVoiceProfile(config.voiceProfile, bangla = false) },
+                                onOpenTtsSettings = openTtsSettings,
                                 onRequestMicPermission = requestMicOnly,
                                 onOpenAccessibilitySettings = openAccessibility,
                                 onNavigateTab = { selectedTab = it }
@@ -385,10 +419,14 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
 
                             1 -> CharacterOverlayScreen(
                                 config = config,
+                                serviceStatus = serviceStatus,
+                                previewEmotion = previewEmotion,
+                                onSelectPreviewEmotion = viewModel::setPreviewEmotion,
                                 onSelectCharacter = viewModel::selectCharacter,
                                 onSelectVoiceProfile = viewModel::selectVoiceProfile,
                                 onToggleVoiceReply = viewModel::setVoiceReplyEnabled,
-                                onTestVoiceProfile = viewModel::testVoiceProfile,
+                                onTestBanglaVoice = { viewModel.testVoiceProfile(it, bangla = true) },
+                                onTestEnglishVoice = { viewModel.testVoiceProfile(it, bangla = false) },
                                 onSaveWakeName = viewModel::updateWakeName,
                                 onToggleOverlayWhileSleeping = viewModel::setOverlayWhileSleeping,
                                 onOverlayOpacityChange = viewModel::setOverlayOpacity,
@@ -418,8 +456,7 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
                                 config = config,
                                 enrollment = enrollment,
                                 permissions = permissions,
-                                isSecurityUnlocked = isSecurityUnlocked,
-                                onRequestPhonePasswordUnlock = launchPhonePasswordForSecurity,
+                                onRequestFingerprintOrPasswordUnlock = triggerOneTimeFingerprintOrPassword,
                                 onVerifyAppPin = viewModel::verifyAppPin,
                                 onSaveAppPin = viewModel::saveAppPin,
                                 onLockSecurityNow = viewModel::lockSecurityGate,

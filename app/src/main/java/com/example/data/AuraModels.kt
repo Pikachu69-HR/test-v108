@@ -10,6 +10,19 @@ import com.example.ui.theme.AuraSakuraSoft
 import com.example.ui.theme.AuraSkyAccent
 import com.example.ui.theme.AuraSkySoft
 
+enum class CharacterEmotion(
+    val displayLabel: String,
+    val toneHint: String
+) {
+    SLEEPING("Sleeping", "Resting peacefully until you call Meo"),
+    IDLE_AWAKE("Awake", "Calm, warm, and ready"),
+    LISTENING("Listening", "Leaning in attentively to hear you"),
+    SPEAKING("Speaking", "Animated expressive speech"),
+    HAPPY("Happy", "Cheerful, bouncy, and sparkling"),
+    THINKING("Thinking", "Curious, analytical, pondering"),
+    SHY_ALERT("Shy / Alert", "Bashful or cautious safety check")
+}
+
 enum class AuraCharacter(
     val id: Int,
     val title: String,
@@ -19,44 +32,64 @@ enum class AuraCharacter(
     val accentColor: Color,
     val softSurfaceColor: Color,
     val overlayBgRgb: Int,
-    val overlayAccentArgb: Int
+    val overlayAccentArgb: Int,
+    val hairPrimaryArgb: Int,
+    val hairHighlightArgb: Int,
+    val eyeColorArgb: Int,
+    val outfitPrimaryArgb: Int,
+    val outfitSecondaryArgb: Int
 ) {
     SAKURA(
         id = 1,
-        title = "Aura Sakura",
-        subtitle = "Clay Cat-Ear Headphones",
-        styleTag = "Choice 1 • Warm Rose",
+        title = "Sakura Chan",
+        subtitle = "3D Live • Rose Twin-Tails",
+        styleTag = "Choice 1 • Warm Sakura",
         avatarRes = R.drawable.img_aura_char_1,
         accentColor = AuraSakuraAccent,
         softSurfaceColor = AuraSakuraSoft,
         overlayBgRgb = 0xFFF1F6,
-        overlayAccentArgb = 0xFFFF6E9F.toInt()
+        overlayAccentArgb = 0xFFFF6E9F.toInt(),
+        hairPrimaryArgb = 0xFFFF8DB8.toInt(),
+        hairHighlightArgb = 0xFFFFC7DD.toInt(),
+        eyeColorArgb = 0xFF5CE0B8.toInt(),
+        outfitPrimaryArgb = 0xFFFFDCEB.toInt(),
+        outfitSecondaryArgb = 0xFFFF9EC2.toInt()
     ),
     SKY(
         id = 2,
-        title = "Hinata Sky",
-        subtitle = "Starlight Pastel Hoodie",
-        styleTag = "Choice 2 • Hinata Lavender",
+        title = "Hinata (Naruto Style)",
+        subtitle = "3D Live • Lavender Hoodie Chibi",
+        styleTag = "Choice 2 • Hinata Live 3D",
         avatarRes = R.drawable.img_aura_char_2,
         accentColor = AuraSkyAccent,
         softSurfaceColor = AuraSkySoft,
-        overlayBgRgb = 0xEEF4FF,
-        overlayAccentArgb = 0xFF5D8BFF.toInt()
+        overlayBgRgb = 0xF3EDFF,
+        overlayAccentArgb = 0xFF9A7BFF.toInt(),
+        hairPrimaryArgb = 0xFF23223B.toInt(),
+        hairHighlightArgb = 0xFF5A528C.toInt(),
+        eyeColorArgb = 0xFFCDBEF5.toInt(),
+        outfitPrimaryArgb = 0xFFD9CCF4.toInt(),
+        outfitSecondaryArgb = 0xFFB5A1E5.toInt()
     ),
     MINT(
         id = 3,
-        title = "Aura Mint",
-        subtitle = "Blossom Cozy Sweater",
+        title = "Mint Neko",
+        subtitle = "3D Live • Blossom Cozy Sweater",
         styleTag = "Choice 3 • Mint Cream",
         avatarRes = R.drawable.img_aura_char_3,
         accentColor = AuraMintAccent,
         softSurfaceColor = AuraMintSoft,
         overlayBgRgb = 0xECFCF6,
-        overlayAccentArgb = 0xFF32C492.toInt()
+        overlayAccentArgb = 0xFF32C492.toInt(),
+        hairPrimaryArgb = 0xFF4CCCA2.toInt(),
+        hairHighlightArgb = 0xFFA5F2D6.toInt(),
+        eyeColorArgb = 0xFF6B8FFF.toInt(),
+        outfitPrimaryArgb = 0xFFD9F7EC.toInt(),
+        outfitSecondaryArgb = 0xFF88DFC0.toInt()
     );
 
     companion object {
-        fun fromId(id: Int): AuraCharacter = entries.firstOrNull { it.id == id } ?: SAKURA
+        fun fromId(id: Int): AuraCharacter = entries.firstOrNull { it.id == id } ?: SKY
     }
 }
 
@@ -69,24 +102,24 @@ enum class VoiceProfile(
 ) {
     HINATA(
         id = "hinata",
-        displayName = "Hinata (Naruto Anime Girl)",
-        description = "Soft, polite & sweet gentle anime-girl voice",
-        pitch = 1.34f,
-        speechRate = 0.94f
+        displayName = "Hinata (Natural Cute Anime)",
+        description = "Sweet, soft, natural human-like anime girl tone",
+        pitch = 1.15f,
+        speechRate = 0.96f
     ),
     SAKURA(
         id = "sakura",
         displayName = "Sakura (Warm Sweet)",
         description = "Warm cheerful companion voice",
-        pitch = 1.20f,
-        speechRate = 0.98f
+        pitch = 1.10f,
+        speechRate = 0.99f
     ),
     CRYSTAL(
         id = "crystal",
-        displayName = "Crystal (Clear AI)",
-        description = "Crisp, bright, energetic assistant tone",
-        pitch = 1.10f,
-        speechRate = 1.04f
+        displayName = "Crystal (Clear Natural)",
+        description = "Crisp, bright, expressive tone",
+        pitch = 1.04f,
+        speechRate = 1.02f
     );
 
     companion object {
@@ -104,7 +137,7 @@ enum class BrainLanguage(
         code = "bn-en",
         displayName = "Bangla + English",
         nativeLabel = "বাংলা + English",
-        speechLocaleTag = "en-IN"
+        speechLocaleTag = "en-US"
     ),
     ENGLISH(
         code = "en-US",
@@ -164,9 +197,10 @@ data class AuraConfig(
     val voiceprintThreshold: Float = 0.72f,
     val requireOwnerVoice: Boolean = true,
     val requirePhonePasswordForSecurity: Boolean = true,
+    val isOwnerIdentityVerified: Boolean = false,
     val appPinHash: String? = null,
     val showOverlayWhileSleeping: Boolean = true,
-    val overlayOpacity: Float = 0.76f,
+    val overlayOpacity: Float = 0.80f,
     val overlayClickThrough: Boolean = false,
     val preferOfflineSpeechPack: Boolean = false,
     val autoStartService: Boolean = false
@@ -184,6 +218,7 @@ data class AuraConfig(
             voiceprintThreshold == other.voiceprintThreshold &&
             requireOwnerVoice == other.requireOwnerVoice &&
             requirePhonePasswordForSecurity == other.requirePhonePasswordForSecurity &&
+            isOwnerIdentityVerified == other.isOwnerIdentityVerified &&
             appPinHash == other.appPinHash &&
             showOverlayWhileSleeping == other.showOverlayWhileSleeping &&
             overlayOpacity == other.overlayOpacity &&
@@ -203,6 +238,7 @@ data class AuraConfig(
         result = 31 * result + voiceprintThreshold.hashCode()
         result = 31 * result + requireOwnerVoice.hashCode()
         result = 31 * result + requirePhonePasswordForSecurity.hashCode()
+        result = 31 * result + isOwnerIdentityVerified.hashCode()
         result = 31 * result + (appPinHash?.hashCode() ?: 0)
         result = 31 * result + showOverlayWhileSleeping.hashCode()
         result = 31 * result + overlayOpacity.hashCode()

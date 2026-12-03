@@ -37,6 +37,7 @@ class AuraPreferencesRepository private constructor(private val appContext: Cont
         val VOICEPRINT_THRESHOLD = floatPreferencesKey("voiceprint_threshold")
         val REQUIRE_OWNER_VOICE = booleanPreferencesKey("require_owner_voice")
         val REQUIRE_PHONE_PASSWORD = booleanPreferencesKey("require_phone_password")
+        val OWNER_IDENTITY_VERIFIED = booleanPreferencesKey("owner_identity_verified")
         val APP_PIN_HASH = stringPreferencesKey("app_pin_hash")
         val OVERLAY_WHILE_SLEEPING = booleanPreferencesKey("overlay_while_sleeping")
         val OVERLAY_OPACITY = floatPreferencesKey("overlay_opacity")
@@ -58,9 +59,10 @@ class AuraPreferencesRepository private constructor(private val appContext: Cont
                 voiceprintThreshold = prefs[Keys.VOICEPRINT_THRESHOLD] ?: 0.72f,
                 requireOwnerVoice = prefs[Keys.REQUIRE_OWNER_VOICE] ?: true,
                 requirePhonePasswordForSecurity = prefs[Keys.REQUIRE_PHONE_PASSWORD] ?: true,
+                isOwnerIdentityVerified = prefs[Keys.OWNER_IDENTITY_VERIFIED] ?: false,
                 appPinHash = prefs[Keys.APP_PIN_HASH],
                 showOverlayWhileSleeping = prefs[Keys.OVERLAY_WHILE_SLEEPING] ?: true,
-                overlayOpacity = prefs[Keys.OVERLAY_OPACITY] ?: 0.76f,
+                overlayOpacity = prefs[Keys.OVERLAY_OPACITY] ?: 0.80f,
                 overlayClickThrough = prefs[Keys.OVERLAY_CLICK_THROUGH] ?: false,
                 preferOfflineSpeechPack = prefs[Keys.PREFER_OFFLINE_SPEECH] ?: false,
                 autoStartService = prefs[Keys.AUTO_START_SERVICE] ?: false
@@ -129,6 +131,10 @@ class AuraPreferencesRepository private constructor(private val appContext: Cont
 
     suspend fun setRequirePhonePasswordForSecurity(enabled: Boolean) = withContext(Dispatchers.IO) {
         appContext.auraDataStore.edit { it[Keys.REQUIRE_PHONE_PASSWORD] = enabled }
+    }
+
+    suspend fun setOwnerIdentityVerified(verified: Boolean) = withContext(Dispatchers.IO) {
+        appContext.auraDataStore.edit { it[Keys.OWNER_IDENTITY_VERIFIED] = verified }
     }
 
     suspend fun setAppPinHash(hash: String?) = withContext(Dispatchers.IO) {

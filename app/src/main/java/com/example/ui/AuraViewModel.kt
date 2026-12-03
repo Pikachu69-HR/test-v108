@@ -13,6 +13,7 @@ import com.example.data.AssistantMode
 import com.example.data.AuraCharacter
 import com.example.data.AuraConfig
 import com.example.data.BrainLanguage
+import com.example.data.CharacterEmotion
 import com.example.data.ControlledAppInfo
 import com.example.data.VoiceProfile
 import com.example.security.AudioVoiceprintEngine
@@ -68,8 +69,8 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     private val _permissions = MutableStateFlow(PermissionsSnapshot())
     val permissions: StateFlow<PermissionsSnapshot> = _permissions.asStateFlow()
 
-    private val _isSecurityUnlocked = MutableStateFlow(false)
-    val isSecurityUnlocked: StateFlow<Boolean> = _isSecurityUnlocked.asStateFlow()
+    private val _previewEmotion = MutableStateFlow<CharacterEmotion?>(null)
+    val previewEmotion: StateFlow<CharacterEmotion?> = _previewEmotion.asStateFlow()
 
     private val _uiToastMessage = MutableStateFlow<String?>(null)
     val uiToastMessage: StateFlow<String?> = _uiToastMessage.asStateFlow()
@@ -123,6 +124,10 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setPreviewEmotion(emotion: CharacterEmotion?) {
+        _previewEmotion.value = emotion
+    }
+
     fun selectVoiceProfile(profile: VoiceProfile) {
         viewModelScope.launch {
             repository.setVoiceProfile(profile)
@@ -136,8 +141,8 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun testVoiceProfile(profile: VoiceProfile) {
-        coordinator.testVoiceProfile(profile)
+    fun testVoiceProfile(profile: VoiceProfile, bangla: Boolean = true) {
+        coordinator.testVoiceProfile(profile, bangla = bangla)
     }
 
     fun updateWakeName(name: String) {
@@ -178,15 +183,6 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setPreferOfflineSpeechPack(enabled: Boolean) {
-        viewModelScope.launch {
-            repository.setPreferOfflineSpeechPack(enabled)
-            if (serviceStatus.value.isRunning) {
-                coordinator.startVoiceService()
-            }
-        }
-    }
-
     fun toggleVoiceService() {
         if (serviceStatus.value.isRunning) {
             coordinator.stopVoiceService()
@@ -207,6 +203,12 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 coordinator.brain.sleepManually()
             }
+        }
+    }
+
+    fun reactToCharacterTap() {
+        viewModelScope.launch {
+            coordinator.brain.reactToCharacterTap()
         }
     }
 
@@ -287,6 +289,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     fun onPendingAppPasswordVerified(app: ControlledAppInfo) {
         coordinator.clearPendingPasswordPrompt()
         viewModelScope.launch {
+            repository.setOwnerIdentityVerified(true)
             coordinator.brain.authorizePendingProtectedApp(app)
         }
     }
@@ -298,12 +301,18 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun unlockSecurityGate() {
-        _isSecurityUnlocked.value = true
+    fun markOwnerIdentityVerified() {
+        viewModelScope.launch {
+            repository.setOwnerIdentityVerified(true)
+            _uiToastMessage.value = "Fingerprint / Phone Password verified & saved! You won't need to verify again."
+        }
     }
 
     fun lockSecurityGate() {
-        _isSecurityUnlocked.value = false
+        viewModelScope.launch {
+            repository.setOwnerIdentityVerified(false)
+            _uiToastMessage.value = "Security re-locked manually."
+        }
     }
 
     fun saveAppPin(pin: String) {
@@ -311,15 +320,17 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.Default) {
             val hash = securityManager.hashPin(pin)
             repository.setAppPinHash(hash)
-            _isSecurityUnlocked.value = true
-            _uiToastMessage.value = "App Security PIN updated."
+            repository.setOwnerIdentityVerified(true)
+            _uiToastMessage.value = "App Security PIN saved & verified!"
         }
     }
 
     fun verifyAppPin(pin: String): Boolean {
         val ok = securityManager.verifyPin(pin, config.value.appPinHash)
         if (ok) {
-            _isSecurityUnlocked.value = true
+            viewModelScope.launch {
+                repository.setOwnerIdentityVerified(true)
+            }
         }
         return ok
     }
@@ -443,6 +454,10 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (wasRunning) coordinator.startVoiceService()
         }
+    }
+
+    fun showToast(msg: String) {
+        _uiToastMessage.value = msg
     }
 
     fun consumeToast() {

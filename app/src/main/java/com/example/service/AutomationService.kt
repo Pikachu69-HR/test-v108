@@ -1,14 +1,10 @@
 package com.example.service
 
 import android.accessibilityservice.AccessibilityService
-import android.animation.ObjectAnimator
-import android.animation.PropertyValuesHolder
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Color
-import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -19,17 +15,15 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.view.animation.AccelerateDecelerateInterpolator
-import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.data.AssistantMode
 import com.example.data.AuraCharacter
+import com.example.data.CharacterEmotion
+import com.example.ui.character.LiveAnimeOverlayView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,9 +34,9 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
- * Accessibility service & Transparent Claymorphic Anime Girl Floating Overlay.
- * Supports smooth dragging, tap-to-wake/sleep, configurable glass transparency,
- * screen text understanding, screen lock, APK launching, and smooth typing.
+ * Accessibility service & Live 3D Transparent Anime Girl Floating Overlay.
+ * Renders the animated 3D-shaded character directly on a transparent window
+ * with real-time mouth lip-sync, eye blinking, hair sway, and emotion reactions.
  */
 class AutomationService : AccessibilityService() {
 
@@ -57,19 +51,18 @@ class AutomationService : AccessibilityService() {
     private lateinit var windowManager: WindowManager
     private var overlayParams: WindowManager.LayoutParams? = null
     private var rootOverlay: LinearLayout? = null
-    private var avatarView: ImageView? = null
-    private var glowRingView: View? = null
-    private var textColumnView: LinearLayout? = null
+    private var liveCharacterView: LiveAnimeOverlayView? = null
+    private var speechBubbleContainer: LinearLayout? = null
     private var titleTextView: TextView? = null
     private var statusTextView: TextView? = null
-    private var pulseAnimator: ObjectAnimator? = null
-    private var currentCharId: Int = -1
+
+    private var lastBaseEmotion: CharacterEmotion = CharacterEmotion.SLEEPING
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        buildTransparentClayOverlay()
+        buildTransparentLiveOverlay()
 
         val coordinator = AuraRuntimeCoordinator.getInstance(applicationContext)
         coordinator.updateServiceStatus { it.copy(accessibilityConnected = true) }
@@ -79,67 +72,53 @@ class AutomationService : AccessibilityService() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun buildTransparentClayOverlay() {
-        val container = LinearLayout(this).apply {
+    private fun buildTransparentLiveOverlay() {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(8), dp(14), dp(8))
-            elevation = dp(12).toFloat()
+            setBackgroundColor(Color.TRANSPARENT)
             visibility = View.GONE
         }
 
-        val avatarFrame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(52), dp(52)).apply {
-                marginEnd = dp(8)
-            }
-        }
-
-        val ring = View(this).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER)
-        }
-
-        val avatar = ImageView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER)
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            clipToOutline = true
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) {
-                    outline.setOval(0, 0, view.width, view.height)
-                }
-            }
-        }
-
-        avatarFrame.addView(ring)
-        avatarFrame.addView(avatar)
-
-        val textColumn = LinearLayout(this).apply {
+        // Translucent floating speech bubble (shown cleanly beside the 3D character when awake/speaking)
+        val bubble = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            elevation = dp(8).toFloat()
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            ).apply {
+                marginEnd = dp(4)
+            }
         }
 
         val titleView = TextView(this).apply {
-            textSize = 12.5f
+            textSize = 12f
             setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(0xFF1F1936.toInt())
+            setTextColor(0xFF1E1736.toInt())
             maxLines = 1
         }
 
         val statusView = TextView(this).apply {
             textSize = 11.5f
             setTextColor(0xFF3E355B.toInt())
-            maxWidth = dp(210)
+            maxWidth = dp(185)
             maxLines = 3
             ellipsize = TextUtils.TruncateAt.END
         }
 
-        textColumn.addView(titleView)
-        textColumn.addView(statusView)
+        bubble.addView(titleView)
+        bubble.addView(statusView)
 
-        container.addView(avatarFrame)
-        container.addView(textColumn)
+        // Full-body 3D Live Animated Character View (transparent background)
+        val charView = LiveAnimeOverlayView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(98), dp(120))
+            setBackgroundColor(Color.TRANSPARENT)
+        }
+
+        root.addView(bubble)
+        root.addView(charView)
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -149,18 +128,17 @@ class AutomationService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            x = dp(14)
-            y = dp(56)
+            x = dp(10)
+            y = dp(64)
         }
 
-        // Smooth drag & tap-to-wake/sleep
         var startX = 0
         var startY = 0
         var touchStartX = 0f
         var touchStartY = 0f
         var moved = false
 
-        container.setOnTouchListener { _, event ->
+        root.setOnTouchListener { _, event ->
             val lp = overlayParams ?: return@setOnTouchListener false
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
@@ -177,7 +155,7 @@ class AutomationService : AccessibilityService() {
                     if (abs(dx) > 8 || abs(dy) > 8) moved = true
                     lp.x = (startX + dx).coerceAtLeast(0)
                     lp.y = (startY + dy).coerceAtLeast(0)
-                    runCatching { windowManager.updateViewLayout(container, lp) }
+                    runCatching { windowManager.updateViewLayout(root, lp) }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -198,15 +176,37 @@ class AutomationService : AccessibilityService() {
         }
 
         runCatching {
-            windowManager.addView(container, params)
+            windowManager.addView(root, params)
             overlayParams = params
-            rootOverlay = container
-            avatarView = avatar
-            glowRingView = ring
-            textColumnView = textColumn
+            rootOverlay = root
+            liveCharacterView = charView
+            speechBubbleContainer = bubble
             titleTextView = titleView
             statusTextView = statusView
         }
+    }
+
+    fun updateMouthLipSync(
+        mouthLevel: Float,
+        isSpeaking: Boolean,
+        baseEmotion: CharacterEmotion = lastBaseEmotion
+    ) {
+        val charView = liveCharacterView ?: return
+        lastBaseEmotion = baseEmotion
+        charView.targetMouthOpen = mouthLevel
+        charView.isSpeaking = isSpeaking
+        charView.emotion = baseEmotion
+    }
+
+    fun updateLiveMicAndEmotion(
+        micLevel: Float,
+        emotion: CharacterEmotion,
+        isSpeaking: Boolean
+    ) {
+        val charView = liveCharacterView ?: return
+        charView.micLevel = micLevel
+        charView.isSpeaking = isSpeaking
+        charView.emotion = emotion
     }
 
     fun updateOverlay(
@@ -214,21 +214,29 @@ class AutomationService : AccessibilityService() {
         wakeName: String,
         message: String,
         mode: AssistantMode,
+        emotion: CharacterEmotion,
         keepVisibleWhenSleeping: Boolean,
-        opacity: Float = 0.76f,
+        opacity: Float = 0.80f,
         clickThrough: Boolean = false
     ) {
         serviceScope.launch {
             val container = rootOverlay ?: return@launch
             if (mode == AssistantMode.SLEEP && !keepVisibleWhenSleeping) {
                 container.visibility = View.GONE
-                pulseAnimator?.pause()
+                liveCharacterView?.stopLoop()
                 return@launch
             }
 
-            if (currentCharId != character.id) {
-                avatarView?.setImageResource(character.avatarRes)
-                currentCharId = character.id
+            lastBaseEmotion = emotion
+            liveCharacterView?.apply {
+                this.character = character
+                this.emotion = emotion
+                this.alpha = if (mode == AssistantMode.SLEEP) {
+                    (opacity * 0.92f).coerceIn(0.45f, 1f)
+                } else {
+                    opacity.coerceIn(0.45f, 1f)
+                }
+                startLoop()
             }
 
             val lp = overlayParams
@@ -244,68 +252,34 @@ class AutomationService : AccessibilityService() {
                 }
             }
 
-            // Transparent frosted-clay look controlled by opacity
-            val bgAlpha = (opacity.coerceIn(0.30f, 0.96f) * 255).toInt()
+            // Frosted transparent speech bubble
+            val bubbleAlpha = (opacity.coerceIn(0.30f, 0.94f) * 230).toInt()
             val rgb = character.overlayBgRgb
-            val transparentBgColor = Color.argb(bgAlpha, Color.red(rgb), Color.green(rgb), Color.blue(rgb))
-            val borderAlpha = ((opacity + 0.15f).coerceIn(0.45f, 0.98f) * 255).toInt()
-
-            val clayBg = GradientDrawable().apply {
+            val bubbleBg = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(28).toFloat()
-                setColor(transparentBgColor)
-                setStroke(dp(2), Color.argb(borderAlpha, 255, 255, 255))
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.argb(bubbleAlpha, Color.red(rgb), Color.green(rgb), Color.blue(rgb)))
+                setStroke(dp(1), Color.argb(210, 255, 255, 255))
             }
-            container.background = clayBg
-            container.alpha = if (mode == AssistantMode.SLEEP) 0.85f else 1f
-
-            val ringDrawable = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.TRANSPARENT)
-                setStroke(dp(3), character.overlayAccentArgb)
-            }
-            glowRingView?.background = ringDrawable
+            speechBubbleContainer?.background = bubbleBg
 
             val niceName = wakeName.replaceFirstChar { it.uppercase() }
             if (mode == AssistantMode.SLEEP) {
-                titleTextView?.text = "$niceName • Listening"
-                statusTextView?.text = "Sleeping (tap or call '$niceName')"
+                titleTextView?.text = "$niceName • Zzz"
+                statusTextView?.text = "Call '$niceName' or tap"
             } else {
-                titleTextView?.text = "$niceName • ${mode.labelEn}"
+                titleTextView?.text = "$niceName • ${emotion.displayLabel}"
                 statusTextView?.text = message
             }
-            textColumnView?.visibility = View.VISIBLE
 
             container.visibility = View.VISIBLE
-            ensurePulseAnimation(isAlive = mode != AssistantMode.SLEEP)
         }
     }
 
     fun hideOverlay() {
         serviceScope.launch {
             rootOverlay?.visibility = View.GONE
-            pulseAnimator?.pause()
-        }
-    }
-
-    private fun ensurePulseAnimation(isAlive: Boolean) {
-        val ring = glowRingView ?: return
-        if (pulseAnimator == null) {
-            val sx = PropertyValuesHolder.ofFloat(View.SCALE_X, 0.94f, 1.10f)
-            val sy = PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.94f, 1.10f)
-            val alpha = PropertyValuesHolder.ofFloat(View.ALPHA, 0.42f, 1f)
-            pulseAnimator = ObjectAnimator.ofPropertyValuesHolder(ring, sx, sy, alpha).apply {
-                duration = 1000L
-                repeatCount = ValueAnimator.INFINITE
-                repeatMode = ValueAnimator.REVERSE
-                interpolator = AccelerateDecelerateInterpolator()
-            }
-        }
-        pulseAnimator?.duration = if (isAlive) 850L else 2400L
-        if (pulseAnimator?.isStarted != true) {
-            pulseAnimator?.start()
-        } else if (pulseAnimator?.isPaused == true) {
-            pulseAnimator?.resume()
+            liveCharacterView?.stopLoop()
         }
     }
 
@@ -433,7 +407,7 @@ class AutomationService : AccessibilityService() {
 
     override fun onDestroy() {
         instance = null
-        pulseAnimator?.cancel()
+        liveCharacterView?.stopLoop()
         typingJob?.cancel()
         rootOverlay?.let { runCatching { windowManager.removeView(it) } }
         AuraRuntimeCoordinator.getInstance(applicationContext)

@@ -1,10 +1,10 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -47,14 +49,14 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.example.data.AuraCharacter
 import com.example.data.AuraConfig
+import com.example.data.CharacterEmotion
 import com.example.data.VoiceProfile
-import com.example.ui.theme.ClayAnimeAvatar
+import com.example.service.VoiceServiceStatus
+import com.example.ui.character.Live3DAnimeCharacter
 import com.example.ui.theme.ClayButton
 import com.example.ui.theme.ClayCard
 import com.example.ui.theme.ClayPillBadge
@@ -63,10 +65,14 @@ import com.example.ui.theme.LocalClayPalette
 @Composable
 fun CharacterOverlayScreen(
     config: AuraConfig,
+    serviceStatus: VoiceServiceStatus,
+    previewEmotion: CharacterEmotion?,
+    onSelectPreviewEmotion: (CharacterEmotion?) -> Unit,
     onSelectCharacter: (AuraCharacter) -> Unit,
     onSelectVoiceProfile: (VoiceProfile) -> Unit,
     onToggleVoiceReply: (Boolean) -> Unit,
-    onTestVoiceProfile: (VoiceProfile) -> Unit,
+    onTestBanglaVoice: (VoiceProfile) -> Unit,
+    onTestEnglishVoice: (VoiceProfile) -> Unit,
     onSaveWakeName: (String) -> Unit,
     onToggleOverlayWhileSleeping: (Boolean) -> Unit,
     onOverlayOpacityChange: (Float) -> Unit,
@@ -76,6 +82,7 @@ fun CharacterOverlayScreen(
 ) {
     val selectedChar = config.selectedCharacter
     var wakeNameDraft by remember(config.wakeName) { mutableStateOf(config.wakeName) }
+    val liveEmotion = previewEmotion ?: CharacterEmotion.IDLE_AWAKE
 
     LazyColumn(
         modifier = modifier
@@ -84,7 +91,7 @@ fun CharacterOverlayScreen(
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // 1. Transparent Floating Overlay Live Preview
+        // 1. Interactive 3D Live Transparent Overlay Preview
         item {
             ClayCard(
                 accentGlow = selectedChar.accentColor,
@@ -101,21 +108,21 @@ fun CharacterOverlayScreen(
                             tint = selectedChar.accentColor
                         )
                         Text(
-                            text = "Transparent Overlay Live Preview",
+                            text = "3D Live Transparent Overlay",
                             style = MaterialTheme.typography.titleLarge
                         )
                     }
                     Text(
-                        text = "Drag the floating character anywhere on screen or tap her to wake/sleep. Adjust glass transparency below.",
+                        text = "Breathes, blinks, sways hair, reacts emotionally, and lip-syncs her mouth when talking to you.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    // Checkered wallpaper preview showing real transparency
+                    // Checkered background showing real transparent floating 3D character + frosted bubble
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(118.dp)
+                            .height(155.dp)
                             .clip(RoundedCornerShape(24.dp)),
                         contentAlignment = Alignment.Center
                     ) {
@@ -135,40 +142,79 @@ fun CharacterOverlayScreen(
                             }
                         }
 
-                        val previewBg = Color(selectedChar.overlayBgRgb).copy(alpha = config.overlayOpacity)
                         Row(
                             modifier = Modifier
-                                .padding(horizontal = 14.dp)
-                                .shadow(
-                                    elevation = 12.dp,
-                                    shape = RoundedCornerShape(30.dp),
-                                    ambientColor = selectedChar.accentColor,
-                                    spotColor = selectedChar.accentColor
-                                )
-                                .clip(RoundedCornerShape(30.dp))
-                                .background(previewBg)
-                                .border(2.dp, Color.White.copy(alpha = 0.88f), RoundedCornerShape(30.dp))
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            horizontalArrangement = Arrangement.Center
                         ) {
-                            ClayAnimeAvatar(
-                                drawableRes = selectedChar.avatarRes,
-                                contentDescription = selectedChar.title,
-                                accentColor = selectedChar.accentColor,
-                                isAlive = true,
-                                size = 50.dp
-                            )
-                            Column {
+                            val bubbleBg = Color(selectedChar.overlayBgRgb).copy(alpha = config.overlayOpacity)
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .shadow(8.dp, RoundedCornerShape(22.dp))
+                                    .clip(RoundedCornerShape(22.dp))
+                                    .background(bubbleBg)
+                                    .border(1.5.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(22.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
                                 Text(
-                                    text = "${config.wakeName.replaceFirstChar { it.uppercase() }} • Alive",
+                                    text = "${config.wakeName.replaceFirstChar { it.uppercase() }} • ${liveEmotion.name.lowercase().replace('_', ' ')}",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = Color(0xFF231D3A)
                                 )
                                 Text(
-                                    text = "Kemon achen Master? Ami ready!",
+                                    text = "কেমন আছেন মাস্টার? আমি মিও!",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = Color(0xFF42395E)
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Live3DAnimeCharacter(
+                                character = selectedChar,
+                                emotion = liveEmotion,
+                                mouthOpenLevel = serviceStatus.mouthOpenLevel,
+                                isSpeaking = serviceStatus.isSpeaking,
+                                micLevel = serviceStatus.micLevel,
+                                size = 116.dp
+                            )
+                        }
+                    }
+
+                    // Interactive Emotion Reactions Tester
+                    Text(
+                        text = "Tap to Test Live Reactions",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val emotions = listOf(
+                            CharacterEmotion.IDLE_AWAKE to "Awake",
+                            CharacterEmotion.HAPPY to "Happy",
+                            CharacterEmotion.LISTENING to "Listening",
+                            CharacterEmotion.THINKING to "Thinking",
+                            CharacterEmotion.SHY_ALERT to "Shy",
+                            CharacterEmotion.SLEEPING to "Sleeping"
+                        )
+                        emotions.forEach { (emo, label) ->
+                            val active = liveEmotion == emo
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (active) selectedChar.accentColor else LocalClayPalette.current.surface)
+                                    .border(1.dp, selectedChar.accentColor.copy(alpha = 0.4f), CircleShape)
+                                    .clickable { onSelectPreviewEmotion(emo) }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (active) Color.White else MaterialTheme.colorScheme.onSurface
                                 )
                             }
                         }
@@ -186,7 +232,7 @@ fun CharacterOverlayScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Icon(Icons.Rounded.Opacity, contentDescription = null, tint = selectedChar.accentColor, modifier = Modifier.size(18.dp))
-                                Text("Overlay Glass Opacity", style = MaterialTheme.typography.titleMedium)
+                                Text("Overlay Transparency", style = MaterialTheme.typography.titleMedium)
                             }
                             Text(
                                 text = "${(config.overlayOpacity * 100).toInt()}%",
@@ -209,7 +255,7 @@ fun CharacterOverlayScreen(
             }
         }
 
-        // 2. Anime Girl Voice Selection (Hinata Naruto Voice)
+        // 2. Anime Girl Voice Selection (Hinata Natural Cute Voice)
         item {
             ClayCard(accentGlow = selectedChar.accentColor) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -291,22 +337,34 @@ fun CharacterOverlayScreen(
                         }
                     }
 
-                    ClayButton(
-                        onClick = { onTestVoiceProfile(config.voiceProfile) },
-                        containerColor = selectedChar.accentColor,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("test_hinata_voice_button")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Hear Hinata Greeting Voice", style = MaterialTheme.typography.labelLarge)
+                        ClayButton(
+                            onClick = { onTestBanglaVoice(config.voiceProfile) },
+                            containerColor = selectedChar.accentColor,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("test_hinata_bangla_button")
+                        ) {
+                            Text("Hear বাংলা", style = MaterialTheme.typography.labelLarge)
+                        }
+                        ClayButton(
+                            onClick = { onTestEnglishVoice(config.voiceProfile) },
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("test_hinata_english_button")
+                        ) {
+                            Text("Hear English", style = MaterialTheme.typography.labelLarge)
+                        }
                     }
                 }
             }
         }
 
-        // 3. Overlay Character Choice 1 to 3
+        // 3. 3D Live Overlay Character Choice 1 to 3
         item {
             ClayCard {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -320,7 +378,7 @@ fun CharacterOverlayScreen(
                             tint = selectedChar.accentColor
                         )
                         Text(
-                            text = "Overlay Character Choice (1 to 3)",
+                            text = "3D Live Character Choice (1 to 3)",
                             style = MaterialTheme.typography.titleLarge
                         )
                     }
@@ -346,24 +404,20 @@ fun CharacterOverlayScreen(
                                     shape = RoundedCornerShape(24.dp)
                                 )
                                 .clickable { onSelectCharacter(character) }
-                                .padding(14.dp)
+                                .padding(12.dp)
                                 .testTag("character_choice_${character.id}"),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(70.dp)
-                                    .clip(RoundedCornerShape(22.dp))
-                                    .border(2.dp, Color.White, RoundedCornerShape(22.dp))
-                            ) {
-                                Image(
-                                    painter = painterResource(id = character.avatarRes),
-                                    contentDescription = character.title,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
+                            Live3DAnimeCharacter(
+                                character = character,
+                                emotion = if (isSelected) liveEmotion else CharacterEmotion.IDLE_AWAKE,
+                                mouthOpenLevel = if (isSelected) serviceStatus.mouthOpenLevel else 0f,
+                                isSpeaking = isSelected && serviceStatus.isSpeaking,
+                                micLevel = if (isSelected) serviceStatus.micLevel else 0f,
+                                animate = isSelected,
+                                size = 68.dp
+                            )
 
                             Column(
                                 modifier = Modifier.weight(1f),
@@ -454,11 +508,11 @@ fun CharacterOverlayScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Show Transparent Icon While Sleeping",
+                                text = "Show 3D Character While Sleeping",
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "Keep ${selectedChar.title} gently visible while listening in sleep mode",
+                                text = "Keep ${selectedChar.title} sleeping gently on screen",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -487,7 +541,7 @@ fun CharacterOverlayScreen(
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "Let taps pass straight through the transparent overlay",
+                                text = "Let taps pass straight through the transparent character",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

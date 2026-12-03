@@ -8,6 +8,7 @@ import com.example.brain.BrainActionBridge
 import com.example.brain.LocalAiBrain
 import com.example.data.AssistantMode
 import com.example.data.AuraPreferencesRepository
+import com.example.data.CharacterEmotion
 import com.example.data.ControlledAppInfo
 import com.example.data.VoiceProfile
 import com.example.security.AudioVoiceprintEngine
@@ -20,12 +21,14 @@ data class VoiceServiceStatus(
     val isRunning: Boolean = false,
     val isListening: Boolean = false,
     val isSpeaking: Boolean = false,
+    val mouthOpenLevel: Float = 0f,
     val micLevel: Float = 0f,
-    val activeLocaleTag: String = "en-IN",
+    val activeLocaleTag: String = "en-US",
     val partialTranscript: String = "",
     val lastVoiceMatchScore: Float? = null,
     val recognizerAvailable: Boolean = true,
     val accessibilityConnected: Boolean = false,
+    val banglaVoiceAvailable: Boolean = true,
     val lastError: String? = null
 )
 
@@ -52,18 +55,40 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
 
     init {
         speakerEngine.onSpeechLifecycleChanged = { speaking ->
-            updateServiceStatus { it.copy(isSpeaking = speaking) }
+            val currentSnap = brain.snapshot.value
+            updateServiceStatus {
+                it.copy(
+                    isSpeaking = speaking,
+                    banglaVoiceAvailable = speakerEngine.banglaVoiceAvailable.value
+                )
+            }
+            AutomationService.instance?.updateMouthLipSync(
+                mouthLevel = if (speaking) speakerEngine.mouthOpenLevel.value else 0f,
+                isSpeaking = speaking,
+                baseEmotion = currentSnap.emotion
+            )
             onTtsSpeechStateChanged?.invoke(speaking)
         }
 
+        speakerEngine.onMouthLevelChanged = { level ->
+            val speaking = speakerEngine.isSpeaking.value
+            updateServiceStatus { it.copy(mouthOpenLevel = level) }
+            AutomationService.instance?.updateMouthLipSync(
+                mouthLevel = level,
+                isSpeaking = speaking,
+                baseEmotion = brain.snapshot.value.emotion
+            )
+        }
+
         brain.actionBridge = object : BrainActionBridge {
-            override fun showOverlay(message: String, mode: AssistantMode) {
+            override fun showOverlay(message: String, mode: AssistantMode, emotion: CharacterEmotion) {
                 val config = repository.configFlow.value
                 AutomationService.instance?.updateOverlay(
                     character = config.selectedCharacter,
                     wakeName = config.wakeName,
                     message = message,
                     mode = mode,
+                    emotion = emotion,
                     keepVisibleWhenSleeping = config.showOverlayWhileSleeping,
                     opacity = config.overlayOpacity,
                     clickThrough = config.overlayClickThrough
@@ -78,6 +103,7 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
                         wakeName = config.wakeName,
                         message = "Sleeping • Call '${config.wakeName}'",
                         mode = AssistantMode.SLEEP,
+                        emotion = CharacterEmotion.SLEEPING,
                         keepVisibleWhenSleeping = true,
                         opacity = config.overlayOpacity,
                         clickThrough = config.overlayClickThrough
@@ -129,9 +155,13 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
         }
     }
 
-    fun testVoiceProfile(profile: VoiceProfile) {
+    fun testVoiceProfile(profile: VoiceProfile, bangla: Boolean = true) {
         val wakePretty = repository.configFlow.value.wakeName.replaceFirstChar { it.uppercase() }
-        val sampleText = "Kemon achen Master? Ami $wakePretty, ami ready apnar command manar jonno."
+        val sampleText = if (bangla) {
+            "কেমন আছেন মাস্টার? আমি মিও, আমি রেডি আপনার কমান্ড মানার জন্য।"
+        } else {
+            "Hello Master! I'm $wakePretty, and I'm ready for your command."
+        }
         speakerEngine.speak(sampleText, profile)
     }
 
@@ -140,7 +170,19 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
     }
 
     fun updateServiceStatus(transform: (VoiceServiceStatus) -> VoiceServiceStatus) {
-        _serviceStatus.value = transform(_serviceStatus.value)
+        val updated = transform(_serviceStatus.value)
+        _serviceStatus.value = updated
+        val snap = brain.snapshot.value
+        val overlayEmotion = if (updated.isListening && snap.mode != AssistantMode.SLEEP && !updated.isSpeaking) {
+            CharacterEmotion.LISTENING
+        } else {
+            snap.emotion
+        }
+        AutomationService.instance?.updateLiveMicAndEmotion(
+            micLevel = updated.micLevel,
+            emotion = overlayEmotion,
+            isSpeaking = updated.isSpeaking
+        )
     }
 
     fun startVoiceService() {
@@ -155,7 +197,9 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
     fun stopVoiceService() {
         speakerEngine.stop()
         appContext.stopService(Intent(appContext, VoiceService::class.java))
-        updateServiceStatus { it.copy(isRunning = false, isListening = false, isSpeaking = false, micLevel = 0f) }
+        updateServiceStatus {
+            it.copy(isRunning = false, isListening = false, isSpeaking = false, mouthOpenLevel = 0f, micLevel = 0f)
+        }
     }
 
     fun refreshOverlayAppearance() {
@@ -167,6 +211,7 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
                 wakeName = config.wakeName,
                 message = snap.statusBanner,
                 mode = snap.mode,
+                emotion = snap.emotion,
                 keepVisibleWhenSleeping = config.showOverlayWhileSleeping,
                 opacity = config.overlayOpacity,
                 clickThrough = config.overlayClickThrough

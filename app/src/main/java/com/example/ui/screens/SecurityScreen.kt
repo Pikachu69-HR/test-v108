@@ -67,8 +67,7 @@ fun SecurityScreen(
     config: AuraConfig,
     enrollment: EnrollmentUiState,
     permissions: PermissionsSnapshot,
-    isSecurityUnlocked: Boolean,
-    onRequestPhonePasswordUnlock: () -> Unit,
+    onRequestFingerprintOrPasswordUnlock: () -> Unit,
     onVerifyAppPin: (String) -> Boolean,
     onSaveAppPin: (String) -> Unit,
     onLockSecurityNow: () -> Unit,
@@ -81,7 +80,8 @@ fun SecurityScreen(
     modifier: Modifier = Modifier
 ) {
     val accent = config.selectedCharacter.accentColor
-    val effectiveUnlocked = !config.requirePhonePasswordForSecurity || isSecurityUnlocked
+    // Once verified once via Fingerprint/Password/PIN, stored persistently in config.isOwnerIdentityVerified!
+    val effectiveUnlocked = !config.requirePhonePasswordForSecurity || config.isOwnerIdentityVerified
     var showSetPinDialog by remember { mutableStateOf(false) }
     var showVerifyPinDialog by remember { mutableStateOf(false) }
     var pinError by remember { mutableStateOf<String?>(null) }
@@ -93,7 +93,7 @@ fun SecurityScreen(
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // 1. Phone Password & Owner Security Gate
+        // 1. One-Time Fingerprint / Phone Password Security Gate
         item {
             ClayCard(accentGlow = if (effectiveUnlocked) ClaySuccess else ClayWarning) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -112,21 +112,21 @@ fun SecurityScreen(
                                 tint = if (effectiveUnlocked) ClaySuccess else ClayWarning
                             )
                             Text(
-                                text = "Phone Password Security",
+                                text = "One-Time Fingerprint Gate",
                                 style = MaterialTheme.typography.titleLarge
                             )
                         }
                         ClayPillBadge(
-                            text = if (effectiveUnlocked) "UNLOCKED" else "LOCKED",
+                            text = if (config.isOwnerIdentityVerified) "VERIFIED & SAVED" else if (effectiveUnlocked) "OPEN" else "LOCKED",
                             accentColor = if (effectiveUnlocked) ClaySuccess else ClayWarning
                         )
                     }
 
                     Text(
-                        text = if (permissions.isDeviceSecure) {
-                            "Device lock screen password/biometric is active. Modifying voiceprint or protected APK settings requires your phone password."
-                        } else {
-                            "No system lock screen detected on this device. Set an App Security PIN below to guard your owner voiceprint and APK controls."
+                        text = when {
+                            config.isOwnerIdentityVerified -> "Your fingerprint / phone password is verified and saved permanently. You will not be asked to verify again."
+                            permissions.isDeviceSecure -> "Verify your fingerprint or phone password once—Meo will store it securely so you never need to repeat it."
+                            else -> "Set an App Security PIN once—Meo stores your verification so you won't be prompted again."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -140,7 +140,7 @@ fun SecurityScreen(
                             ClayButton(
                                 onClick = {
                                     if (permissions.isDeviceSecure) {
-                                        onRequestPhonePasswordUnlock()
+                                        onRequestFingerprintOrPasswordUnlock()
                                     } else if (config.appPinHash != null) {
                                         showVerifyPinDialog = true
                                     } else {
@@ -155,7 +155,7 @@ fun SecurityScreen(
                                 Icon(Icons.Rounded.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = if (permissions.isDeviceSecure) "Verify Phone Password" else "Enter App PIN",
+                                    text = if (permissions.isDeviceSecure) "Verify Fingerprint Once" else "Enter App PIN",
                                     style = MaterialTheme.typography.labelLarge
                                 )
                             }
@@ -174,16 +174,16 @@ fun SecurityScreen(
                                     style = MaterialTheme.typography.labelLarge
                                 )
                             }
-                            if (config.requirePhonePasswordForSecurity) {
+                            if (config.isOwnerIdentityVerified && config.requirePhonePasswordForSecurity) {
                                 ClayButton(
                                     onClick = onLockSecurityNow,
                                     containerColor = LocalClayPalette.current.surface,
                                     contentColor = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.weight(0.7f)
+                                    modifier = Modifier.weight(0.75f)
                                 ) {
                                     Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Lock", style = MaterialTheme.typography.labelLarge)
+                                    Text("Re-Lock", style = MaterialTheme.typography.labelLarge)
                                 }
                             }
                         }
@@ -200,11 +200,11 @@ fun SecurityScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Require Phone Password for Voice Changes",
+                                text = "Require Initial Fingerprint / Password",
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "Protects voiceprint & sensitive APK toggles",
+                                text = "Once verified, remains unlocked across restarts",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -213,7 +213,7 @@ fun SecurityScreen(
                             checked = config.requirePhonePasswordForSecurity,
                             onCheckedChange = {
                                 if (effectiveUnlocked) onToggleRequirePhonePassword(it)
-                                else if (permissions.isDeviceSecure) onRequestPhonePasswordUnlock()
+                                else if (permissions.isDeviceSecure) onRequestFingerprintOrPasswordUnlock()
                                 else showVerifyPinDialog = true
                             },
                             colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = accent)
@@ -302,7 +302,7 @@ fun SecurityScreen(
                         ClayButton(
                             onClick = {
                                 if (effectiveUnlocked) onRecordNextSample()
-                                else if (permissions.isDeviceSecure) onRequestPhonePasswordUnlock()
+                                else if (permissions.isDeviceSecure) onRequestFingerprintOrPasswordUnlock()
                                 else showVerifyPinDialog = true
                             },
                             enabled = !enrollment.isRecording && !enrollment.isVerifying,
@@ -362,7 +362,7 @@ fun SecurityScreen(
                             checked = config.requireOwnerVoice,
                             onCheckedChange = {
                                 if (effectiveUnlocked) onToggleRequireOwnerVoice(it)
-                                else if (permissions.isDeviceSecure) onRequestPhonePasswordUnlock()
+                                else if (permissions.isDeviceSecure) onRequestFingerprintOrPasswordUnlock()
                                 else showVerifyPinDialog = true
                             },
                             colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = accent)
@@ -396,7 +396,7 @@ fun SecurityScreen(
                         TextButton(
                             onClick = {
                                 if (effectiveUnlocked) onClearVoiceprint()
-                                else if (permissions.isDeviceSecure) onRequestPhonePasswordUnlock()
+                                else if (permissions.isDeviceSecure) onRequestFingerprintOrPasswordUnlock()
                                 else showVerifyPinDialog = true
                             },
                             modifier = Modifier.align(Alignment.End)
@@ -426,7 +426,7 @@ fun SecurityScreen(
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = "Aura can lock your phone instantly ('lock phone' / 'ফোন লক করো'), and Android requires your fingerprint, face, or phone password to unlock the device.",
+                            text = "Meo can lock your phone instantly ('lock phone' / 'ফোন লক করো'), and Android requires your fingerprint, face, or phone password to unlock the device.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -441,7 +441,7 @@ fun SecurityScreen(
     if (showSetPinDialog) {
         PinEntryDialog(
             title = "Set App Security PIN",
-            subtitle = "Enter a 4–8 digit PIN to protect Aura security settings.",
+            subtitle = "Enter a 4–8 digit PIN to protect Meo security settings.",
             errorText = pinError,
             onDismiss = {
                 pinError = null
@@ -462,7 +462,7 @@ fun SecurityScreen(
     if (showVerifyPinDialog) {
         PinEntryDialog(
             title = "Enter App Security PIN",
-            subtitle = "Verify your PIN to unlock voiceprint and APK security controls.",
+            subtitle = "Verify your PIN once to keep security unlocked.",
             errorText = pinError,
             onDismiss = {
                 pinError = null

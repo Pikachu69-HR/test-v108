@@ -56,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -67,9 +68,10 @@ import com.example.data.AssistantMode
 import com.example.data.AuraConfig
 import com.example.data.BrainLanguage
 import com.example.data.BrainLogEntry
+import com.example.data.CharacterEmotion
 import com.example.service.VoiceServiceStatus
 import com.example.ui.PermissionsSnapshot
-import com.example.ui.theme.ClayAnimeAvatar
+import com.example.ui.character.Live3DAnimeCharacter
 import com.example.ui.theme.ClayButton
 import com.example.ui.theme.ClayCard
 import com.example.ui.theme.ClayError
@@ -89,29 +91,37 @@ fun HomeScreen(
     permissions: PermissionsSnapshot,
     onToggleService: () -> Unit,
     onToggleWakeSleep: () -> Unit,
+    onCharacterTap: () -> Unit,
     onSelectLanguage: (BrainLanguage) -> Unit,
     onSubmitCommand: (String) -> Unit,
-    onTestHinataVoice: () -> Unit,
+    onTestBanglaVoice: () -> Unit,
+    onTestEnglishVoice: () -> Unit,
+    onOpenTtsSettings: () -> Unit,
     onRequestMicPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onNavigateTab: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val character = config.selectedCharacter
-    val isAlive = serviceStatus.isRunning || brain.mode != AssistantMode.SLEEP
     var commandInput by remember { mutableStateOf("") }
+
+    val activeEmotion = when {
+        serviceStatus.isListening && brain.mode != AssistantMode.SLEEP && !serviceStatus.isSpeaking ->
+            CharacterEmotion.LISTENING
+        else -> brain.emotion
+    }
 
     val quickChips = remember(config.wakeName) {
         val wake = config.wakeName.replaceFirstChar { it.uppercase() }
         listOf(
-            wake,
+            "Hey $wake",
+            "হেই মিও",
             "Read screen",
-            "Kemon acho",
+            "স্ক্রিন পড়ো",
             "Open WhatsApp",
             "হোয়াটসঅ্যাপ খোলো",
-            "Phone lock koro",
-            "ব্যাটারি",
-            "Ghumao"
+            "ব্যাটারি কত",
+            "ঘুমাও"
         )
     }
 
@@ -122,25 +132,43 @@ fun HomeScreen(
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // 1. Hero Alive Meo Companion Card
+        // 1. Hero Alive 3D Character Card
         item {
             ClayCard(
                 accentGlow = character.accentColor,
-                contentPadding = PaddingValues(20.dp)
+                contentPadding = PaddingValues(18.dp)
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        ClayAnimeAvatar(
-                            drawableRes = character.avatarRes,
-                            contentDescription = "${character.title} claymorphism avatar",
-                            accentColor = character.accentColor,
-                            isAlive = isAlive,
-                            size = 86.dp
-                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(
+                                    Brush.radialGradient(
+                                        listOf(
+                                            character.softSurfaceColor,
+                                            character.accentColor.copy(alpha = 0.08f)
+                                        )
+                                    )
+                                )
+                                .clickable { onCharacterTap() }
+                                .padding(4.dp)
+                                .testTag("live_character_stage"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Live3DAnimeCharacter(
+                                character = character,
+                                emotion = activeEmotion,
+                                mouthOpenLevel = serviceStatus.mouthOpenLevel,
+                                isSpeaking = serviceStatus.isSpeaking,
+                                micLevel = serviceStatus.micLevel,
+                                size = 114.dp
+                            )
+                        }
 
                         Column(
                             modifier = Modifier.weight(1f),
@@ -161,16 +189,16 @@ fun HomeScreen(
                                     serviceStatus.isRunning -> "AWAKE"
                                     else -> "OFFLINE"
                                 }
-                                val badgeColor = when {
-                                    serviceStatus.isSpeaking -> character.accentColor
-                                    serviceStatus.isRunning -> ClaySuccess
-                                    else -> character.accentColor
-                                }
                                 ClayPillBadge(
                                     text = badgeText,
-                                    accentColor = badgeColor
+                                    accentColor = if (serviceStatus.isRunning) ClaySuccess else character.accentColor
                                 )
                             }
+                            ClayPillBadge(
+                                text = "${activeEmotion.displayLabel} • ${brain.emotionToneLabel}",
+                                accentColor = character.accentColor,
+                                leadingDot = true
+                            )
                             Text(
                                 text = "${character.title} • ${config.voiceProfile.displayName}",
                                 style = MaterialTheme.typography.labelMedium,
@@ -191,41 +219,35 @@ fun HomeScreen(
                     // Live Mic / Speaking status bar
                     AnimatedVisibility(visible = serviceStatus.isRunning || serviceStatus.isSpeaking) {
                         val animatedLevel by animateFloatAsState(
-                            targetValue = if (serviceStatus.isSpeaking) 0.72f else serviceStatus.micLevel.coerceIn(0.06f, 1f),
+                            targetValue = if (serviceStatus.isSpeaking) serviceStatus.mouthOpenLevel.coerceIn(0.15f, 1f) else serviceStatus.micLevel.coerceIn(0.06f, 1f),
                             animationSpec = spring(),
                             label = "mic_rms"
                         )
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(
-                                        imageVector = if (serviceStatus.isSpeaking) Icons.Rounded.VolumeUp else Icons.Rounded.GraphicEq,
-                                        contentDescription = "Microphone or voice status",
-                                        tint = character.accentColor,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Text(
-                                        text = when {
-                                            serviceStatus.isSpeaking -> "Hinata voice speaking..."
-                                            serviceStatus.lastError != null -> serviceStatus.lastError
-                                            serviceStatus.partialTranscript.isNotEmpty() -> "Heard: \"${serviceStatus.partialTranscript}\""
-                                            brain.mode == AssistantMode.SLEEP -> "Sleeping • Listening for '${config.wakeName}' (${serviceStatus.activeLocaleTag})"
-                                            else -> "Awake • Listening for commands (${serviceStatus.activeLocaleTag})"
-                                        },
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (serviceStatus.lastError != null) ClayWarning else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                                Icon(
+                                    imageVector = if (serviceStatus.isSpeaking) Icons.Rounded.VolumeUp else Icons.Rounded.GraphicEq,
+                                    contentDescription = "Microphone or voice status",
+                                    tint = character.accentColor,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = when {
+                                        serviceStatus.isSpeaking -> "Speaking (${activeEmotion.displayLabel})..."
+                                        serviceStatus.lastError != null -> serviceStatus.lastError
+                                        serviceStatus.partialTranscript.isNotEmpty() -> "Heard: \"${serviceStatus.partialTranscript}\""
+                                        brain.mode == AssistantMode.SLEEP -> "Sleeping • Listening for '${config.wakeName}' (${serviceStatus.activeLocaleTag})"
+                                        else -> "Awake • Listening (${serviceStatus.activeLocaleTag})"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (serviceStatus.lastError != null) ClayWarning else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                             LinearProgressIndicator(
                                 progress = { animatedLevel },
@@ -282,36 +304,72 @@ fun HomeScreen(
                         }
                     }
 
-                    // Quick Hinata Greeting Test button
+                    // Pure Bangla vs Pure English Voice Test Row
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(character.softSurfaceColor.copy(alpha = 0.65f))
-                            .clickable(onClick = onTestHinataVoice)
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(character.softSurfaceColor.copy(alpha = 0.8f))
+                                .clickable(onClick = onTestBanglaVoice)
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .testTag("test_bangla_voice_button"),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(Icons.Rounded.VolumeUp, contentDescription = null, tint = character.accentColor, modifier = Modifier.size(18.dp))
                             Text(
-                                text = "Hear Hinata greeting: \"Kemon achen Master? Ami Meo...\"",
+                                text = "বাংলা ভয়েস শুনুন",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = Color(0xFF231D3A),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Text(
-                            text = "Play",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = character.accentColor
-                        )
+
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f))
+                                .clickable(onClick = onTestEnglishVoice)
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .testTag("test_english_voice_button"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Rounded.VolumeUp, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "Hear English Voice",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (!serviceStatus.banglaVoiceAvailable) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(ClayWarning.copy(alpha = 0.14f))
+                                .clickable(onClick = onOpenTtsSettings)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = ClayWarning, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "Bangla TTS voice pack not installed on device. Tap to install Bengali (Bangladesh) in TTS Settings.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
                 }
             }
@@ -336,7 +394,7 @@ fun HomeScreen(
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = "Understands English, Bangla & Banglish commands + screen text",
+                                text = "Replies in pure বাংলা for Bangla, and pure English for English",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -406,9 +464,9 @@ fun HomeScreen(
                     )
                     ReadinessRow(
                         icon = Icons.Rounded.AccessibilityNew,
-                        title = "Transparent Overlay & Text Reader",
+                        title = "Transparent 3D Overlay & Text Reader",
                         subtitle = if (permissions.isAccessibilityEnabled) {
-                            "Connected • Opacity ${(config.overlayOpacity * 100).toInt()}%"
+                            "Connected • Live 3D overlay at ${(config.overlayOpacity * 100).toInt()}%"
                         } else {
                             "Enable Meo in Accessibility Settings"
                         },
@@ -418,13 +476,13 @@ fun HomeScreen(
                     )
                     ReadinessRow(
                         icon = Icons.Rounded.Lock,
-                        title = "Owner Voice & Phone Password",
+                        title = "Owner Fingerprint & Voiceprint",
                         subtitle = buildString {
-                            append(if (config.voiceprint != null) "Voiceprint enrolled" else "Enroll 5 voice samples")
+                            append(if (config.isOwnerIdentityVerified) "Fingerprint/Password Saved" else "Verify Fingerprint Once")
                             append(" • ")
-                            append(if (permissions.isDeviceSecure) "Phone Password active" else "App PIN fallback")
+                            append(if (config.voiceprint != null) "Voiceprint Enrolled" else "Enroll Voiceprint")
                         },
-                        isReady = config.voiceprint != null,
+                        isReady = config.isOwnerIdentityVerified || config.voiceprint != null,
                         onClick = { onNavigateTab(3) },
                         testTag = "readiness_security"
                     )
@@ -444,7 +502,7 @@ fun HomeScreen(
             }
         }
 
-        // 4. Local AI Brain Live Console (Bangla & English + Screen Text)
+        // 4. Local AI Brain Live Console
         item {
             ClayCard(accentGlow = character.accentColor) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -463,7 +521,7 @@ fun HomeScreen(
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = "Say or type commands in Bangla, Banglish, or English",
+                                text = "Test pure বাংলা or English phrases & watch Meo react and talk",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -502,7 +560,7 @@ fun HomeScreen(
                         OutlinedTextField(
                             value = commandInput,
                             onValueChange = { commandInput = it },
-                            placeholder = { Text("Type 'Meo', 'read screen', 'হোয়াটসঅ্যাপ খোলো'...") },
+                            placeholder = { Text("Type 'হেই মিও', 'Hey Meo', 'read screen'...") },
                             singleLine = true,
                             shape = RoundedCornerShape(20.dp),
                             colors = OutlinedTextFieldDefaults.colors(

@@ -30,8 +30,8 @@ import kotlinx.coroutines.launch
 
 /**
  * Always-on Foreground Voice Service for Meo (Aura).
- * Starts in SLEEP mode and listens continuously for the owner's wake word.
- * Fixes SpeechRecognizer busy/offline/partial-wake bugs and pauses mic cleanly during TTS playback.
+ * Starts in SLEEP mode and listens continuously for the owner's wake word ("Meo" / "মিও").
+ * Keeps SpeechRecognizer resilient across bilingual (bn-BD / en-US) cycles and pauses cleanly during TTS speech.
  */
 class VoiceService : Service() {
 
@@ -46,7 +46,7 @@ class VoiceService : Service() {
     private var speechRecognizer: SpeechRecognizer? = null
     private var tickerJob: Job? = null
     private var restartJob: Job? = null
-    private var activeLocaleTag: String = "en-IN"
+    private var activeLocaleTag: String = "en-US"
     private var bilingualAlternator: Boolean = false
     private var fallbackDisableOffline: Boolean = false
     private var isPausedForTts: Boolean = false
@@ -63,7 +63,7 @@ class VoiceService : Service() {
                     coordinator.updateServiceStatus { it.copy(isListening = false, micLevel = 0f) }
                 } else if (isPausedForTts) {
                     isPausedForTts = false
-                    scheduleListeningRestart(delayMs = 320L)
+                    scheduleListeningRestart(delayMs = 340L)
                 }
             }
         }
@@ -71,7 +71,7 @@ class VoiceService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_TOGGLE_LOCALE) {
-            activeLocaleTag = if (activeLocaleTag == "bn-BD") "en-IN" else "bn-BD"
+            activeLocaleTag = if (activeLocaleTag == "bn-BD") "en-US" else "bn-BD"
             coordinator.updateServiceStatus { it.copy(activeLocaleTag = activeLocaleTag) }
             updateNotification()
             scheduleListeningRestart(delayMs = 200L)
@@ -82,11 +82,7 @@ class VoiceService : Service() {
 
         val config = coordinator.repository.configFlow.value
         fallbackDisableOffline = !config.preferOfflineSpeechPack
-        activeLocaleTag = when (config.brainLanguage) {
-            BrainLanguage.BANGLA -> "bn-BD"
-            BrainLanguage.ENGLISH -> "en-US"
-            BrainLanguage.BILINGUAL -> if (bilingualAlternator) "bn-BD" else "en-IN"
-        }
+        activeLocaleTag = resolveLocaleForConfig(config.brainLanguage)
 
         val hasMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val recognizerAvailable = SpeechRecognizer.isRecognitionAvailable(this)
@@ -96,11 +92,11 @@ class VoiceService : Service() {
                 isRunning = true,
                 activeLocaleTag = activeLocaleTag,
                 recognizerAvailable = recognizerAvailable,
+                banglaVoiceAvailable = coordinator.speakerEngine.banglaVoiceAvailable.value,
                 lastError = if (!hasMic) "Microphone permission required" else null
             )
         }
 
-        // Start engine in SLEEP mode while listening continuously
         serviceScope.launch {
             coordinator.brain.enterSleepListeningMode()
         }
@@ -131,6 +127,14 @@ class VoiceService : Service() {
         }
 
         return START_STICKY
+    }
+
+    private fun resolveLocaleForConfig(lang: BrainLanguage): String {
+        return when (lang) {
+            BrainLanguage.BANGLA -> "bn-BD"
+            BrainLanguage.ENGLISH -> "en-US"
+            BrainLanguage.BILINGUAL -> if (bilingualAlternator) "bn-BD" else "en-US"
+        }
     }
 
     private fun startForegroundSafely() {
@@ -177,7 +181,7 @@ class VoiceService : Service() {
             Intent(this, VoiceService::class.java).setAction(ACTION_TOGGLE_LOCALE),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val langTagLabel = if (activeLocaleTag == "bn-BD") "বাংলা (bn-BD)" else "EN/Banglish ($activeLocaleTag)"
+        val langTagLabel = if (activeLocaleTag == "bn-BD") "বাংলা (bn-BD)" else "English (en-US)"
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
@@ -239,18 +243,13 @@ class VoiceService : Service() {
                         SpeechRecognizer.ERROR_SERVER,
                         SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
                         SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
-                            // Auto-fallback from strict offline pack if unavailable on device
                             fallbackDisableOffline = true
-                            coordinator.updateServiceStatus {
-                                it.copy(lastError = "Switching speech recognizer mode (code $error)...")
-                            }
                             scheduleListeningRestart(delayMs = 350L)
                         }
 
                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
                         SpeechRecognizer.ERROR_CLIENT,
                         SpeechRecognizer.ERROR_AUDIO -> {
-                            // Recreate recognizer cleanly to recover microphone pipeline
                             scheduleRecognizerRebuildAndRestart(delayMs = 700L)
                         }
 
@@ -258,7 +257,7 @@ class VoiceService : Service() {
                         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
                             if (config.brainLanguage == BrainLanguage.BILINGUAL) {
                                 bilingualAlternator = !bilingualAlternator
-                                activeLocaleTag = if (bilingualAlternator) "bn-BD" else "en-IN"
+                                activeLocaleTag = if (bilingualAlternator) "bn-BD" else "en-US"
                                 coordinator.updateServiceStatus { it.copy(activeLocaleTag = activeLocaleTag) }
                             }
                             scheduleListeningRestart(delayMs = 220L)
@@ -326,11 +325,7 @@ class VoiceService : Service() {
         } ?: return
 
         val config = coordinator.repository.configFlow.value
-        activeLocaleTag = when (config.brainLanguage) {
-            BrainLanguage.BANGLA -> "bn-BD"
-            BrainLanguage.ENGLISH -> "en-US"
-            BrainLanguage.BILINGUAL -> if (bilingualAlternator) "bn-BD" else "en-IN"
-        }
+        activeLocaleTag = resolveLocaleForConfig(config.brainLanguage)
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -389,7 +384,7 @@ class VoiceService : Service() {
         }
         speechRecognizer = null
         coordinator.updateServiceStatus {
-            it.copy(isRunning = false, isListening = false, isSpeaking = false, micLevel = 0f)
+            it.copy(isRunning = false, isListening = false, isSpeaking = false, mouthOpenLevel = 0f, micLevel = 0f)
         }
         AutomationService.instance?.hideOverlay()
         serviceScope.cancel()
