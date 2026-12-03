@@ -63,10 +63,15 @@ object ResponseToneAnalyzer {
             "START_MESSAGE",
             "TYPE_MESSAGE",
             "CALL_PLACED",
+            "SEARCH_IN_APP",
+            "CLICK_SCREEN_ITEM",
+            "SCREEN_NAVIGATION",
             "QUERY_BATTERY" -> return ToneDecision(CharacterEmotion.HAPPY, "Cheerful • Happy")
 
             "UNDERSTAND_SCREEN_TEXT",
             "UNDERSTAND_SCREEN_EMPTY",
+            "APP_CONTEXT_INFO",
+            "SEARCH_NOT_FOUND",
             "HELP",
             "UNKNOWN",
             "CONTACT_NOT_FOUND",

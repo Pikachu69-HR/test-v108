@@ -4,6 +4,9 @@ import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -20,11 +23,13 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.data.AssistantMode
 import com.example.data.AuraCharacter
 import com.example.data.CharacterEmotion
+import com.example.data.ScreenContext
 import com.example.ui.character.LiveAnimeOverlayView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,22 +38,34 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
 import kotlin.math.abs
 
 /**
  * Accessibility service & Live 3D Transparent Anime Girl Floating Overlay.
- * Renders the animated 3D-shaded character directly on a transparent window
- * with real-time mouth lip-sync, eye blinking, hair sway, and emotion reactions.
+ * Provides accurate cross-app screen reading & understanding, WhatsApp/Telegram searchbar
+ * automation, contact chat launching, smooth typing, and voice-driven screen navigation.
  */
 class AutomationService : AccessibilityService() {
 
     companion object {
         @Volatile
         var instance: AutomationService? = null
+
+        private val WHATSAPP_PACKAGES = listOf("com.whatsapp", "com.whatsapp.w4b")
+        private val TELEGRAM_PACKAGES = listOf(
+            "org.telegram.messenger",
+            "org.telegram.messenger.web",
+            "org.thunderdog.challegram"
+        )
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var typingJob: Job? = null
+
+    @Volatile
+    private var lastForegroundPackage: String = ""
 
     private lateinit var windowManager: WindowManager
     private var overlayParams: WindowManager.LayoutParams? = null
@@ -82,7 +99,6 @@ class AutomationService : AccessibilityService() {
             visibility = View.GONE
         }
 
-        // Translucent floating speech bubble (shown cleanly beside the 3D character when awake/speaking)
         val bubble = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -113,7 +129,6 @@ class AutomationService : AccessibilityService() {
         bubble.addView(titleView)
         bubble.addView(statusView)
 
-        // Full-body 3D Live Animated Character View (transparent background)
         val charView = LiveAnimeOverlayView(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(98), dp(120))
             setBackgroundColor(Color.TRANSPARENT)
@@ -254,7 +269,6 @@ class AutomationService : AccessibilityService() {
                 }
             }
 
-            // Frosted transparent speech bubble
             val bubbleAlpha = (opacity.coerceIn(0.30f, 0.94f) * 230).toInt()
             val rgb = character.overlayBgRgb
             val bubbleBg = GradientDrawable().apply {
@@ -285,30 +299,326 @@ class AutomationService : AccessibilityService() {
         }
     }
 
-    fun extractScreenSummary(): String {
-        val root = rootInActiveWindow ?: return ""
-        val collected = LinkedHashSet<String>()
-        collectNodeText(root, collected, maxItems = 20)
-        return collected.joinToString(". ").take(500)
+    /**
+     * Resolves the real active foreground application window, skipping Meo's floating overlay,
+     * system bars, and soft keyboard windows.
+     */
+    private fun getBestApplicationRoot(): AccessibilityNodeInfo? {
+        val active = runCatching { rootInActiveWindow }.getOrNull()
+        if (active != null && !isIgnoredPackage(active.packageName?.toString())) {
+            return active
+        }
+
+        val appWindows = runCatching { windows }.getOrNull().orEmpty()
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+
+        // Prefer focused or active application window outside Meo / SystemUI
+        val preferred = appWindows
+            .sortedByDescending { (if (it.isFocused) 4 else 0) + (if (it.isActive) 2 else 0) }
+            .mapNotNull { runCatching { it.root }.getOrNull() }
+            .firstOrNull { !isIgnoredPackage(it.packageName?.toString()) }
+
+        return preferred ?: active ?: appWindows.firstOrNull()?.root
     }
 
-    private fun collectNodeText(
-        node: AccessibilityNodeInfo?,
-        out: MutableSet<String>,
-        maxItems: Int
-    ) {
-        if (node == null || out.size >= maxItems) return
-        val txt = node.text?.toString()?.trim()
-        val desc = node.contentDescription?.toString()?.trim()
-        if (!txt.isNullOrEmpty() && txt.length >= 2) {
-            out.add(txt)
-        } else if (!desc.isNullOrEmpty() && desc.length >= 2) {
-            out.add(desc)
+    private fun isIgnoredPackage(pkg: String?): Boolean {
+        if (pkg.isNullOrBlank()) return true
+        return pkg == "com.android.systemui" ||
+            pkg.contains("inputmethod", ignoreCase = true) ||
+            pkg.contains("gboard", ignoreCase = true)
+    }
+
+    fun getCurrentForegroundPackage(): String {
+        val rootPkg = getBestApplicationRoot()?.packageName?.toString().orEmpty()
+        return rootPkg.ifBlank { lastForegroundPackage }
+    }
+
+    fun extractScreenUnderstanding(): ScreenContext {
+        val root = getBestApplicationRoot() ?: return ScreenContext()
+        val pkg = root.packageName?.toString()?.takeIf { it.isNotBlank() } ?: lastForegroundPackage
+        val appName = resolveReadableAppName(pkg)
+
+        val collected = LinkedHashSet<String>()
+        var hasSearch = false
+        var hasChatInput = false
+        var hasScroll = false
+
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 28) return
+            if (!node.isVisibleToUser) return
+
+            val cls = node.className?.toString()?.lowercase(Locale.ROOT).orEmpty()
+            val resId = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
+            val txt = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                node.hintText?.toString()?.trim().orEmpty()
+            } else ""
+
+            if (node.isScrollable || cls.contains("recyclerview") || cls.contains("listview")) {
+                hasScroll = true
+            }
+
+            if (node.isEditable || cls.contains("edittext")) {
+                val combined = "$resId $hint $desc".lowercase(Locale.ROOT)
+                if (combined.contains("search") || combined.contains("খুঁজ") || combined.contains("সার্চ") || combined.contains("query")) {
+                    hasSearch = true
+                } else {
+                    hasChatInput = true
+                }
+            } else if (resId.contains("search") || desc.equals("Search", ignoreCase = true)) {
+                hasSearch = true
+            }
+
+            if (collected.size < 36) {
+                if (txt.length >= 2 && txt != hint && !isNoisyUiToken(txt)) {
+                    collected.add(txt)
+                } else if (desc.length >= 2 && !isNoisyUiToken(desc)) {
+                    collected.add(desc)
+                }
+            }
+
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i), depth + 1)
+            }
         }
-        for (i in 0 until node.childCount) {
-            if (out.size >= maxItems) break
-            collectNodeText(node.getChild(i), out, maxItems)
+
+        walk(root, 0)
+
+        return ScreenContext(
+            packageName = pkg,
+            appName = appName,
+            isSearchBarOpen = hasSearch,
+            isChatInputOpen = hasChatInput,
+            hasScrollableList = hasScroll,
+            visibleItems = collected.toList()
+        )
+    }
+
+    fun extractScreenSummary(): String {
+        return extractScreenUnderstanding().summaryText.take(900)
+    }
+
+    private fun isNoisyUiToken(value: String): Boolean {
+        val trimmed = value.trim()
+        if (trimmed.length <= 1) return true
+        if (trimmed.equals("Navigate up", ignoreCase = true)) return true
+        return false
+    }
+
+    private fun resolveReadableAppName(pkg: String): String {
+        if (pkg.isBlank()) return ""
+        return when (pkg) {
+            "com.whatsapp" -> "WhatsApp"
+            "com.whatsapp.w4b" -> "WhatsApp Business"
+            "org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram" -> "Telegram"
+            "com.google.android.apps.messaging" -> "Messages"
+            "com.android.chrome" -> "Chrome"
+            "com.google.android.youtube" -> "YouTube"
+            else -> runCatching {
+                val info = packageManager.getApplicationInfo(pkg, 0)
+                packageManager.getApplicationLabel(info).toString()
+            }.getOrElse { pkg.substringAfterLast('.') }
         }
+    }
+
+    /**
+     * Searches for a contact name or phone number inside WhatsApp, Telegram, or the current active app's searchbar.
+     */
+    suspend fun searchInAppOrScreen(query: String, targetPackage: String?): Boolean = withContext(Dispatchers.Main.immediate) {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) return@withContext false
+
+        val resolvedPkg = resolveTargetPackageVariant(targetPackage)
+        if (resolvedPkg != null) {
+            val currentPkg = getCurrentForegroundPackage()
+            if (!packagesBelongToSameFamily(currentPkg, resolvedPkg)) {
+                val launched = openPackage(resolvedPkg, resolveReadableAppName(resolvedPkg))
+                if (!launched) return@withContext false
+                // Wait cleanly up to 2.2s for the app window to appear on screen
+                repeat(12) {
+                    delay(180L)
+                    if (packagesBelongToSameFamily(getCurrentForegroundPackage(), resolvedPkg)) {
+                        return@repeat
+                    }
+                }
+                delay(220L)
+            }
+        }
+
+        var root = getBestApplicationRoot() ?: return@withContext false
+        var searchField = findSearchEditText(root)
+
+        if (searchField == null) {
+            val searchTrigger = findSearchButtonNode(root)
+            if (searchTrigger != null) {
+                searchTrigger.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                repeat(7) {
+                    delay(160L)
+                    root = getBestApplicationRoot() ?: return@repeat
+                    searchField = findSearchEditText(root)
+                    if (searchField != null) return@repeat
+                }
+            }
+        }
+
+        val targetField = searchField ?: findAnyEditableField(root) ?: return@withContext false
+        targetField.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        delay(80L)
+        targetField.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        delay(60L)
+        setNodeTextReliable(targetField, cleanQuery)
+    }
+
+    /**
+     * Taps a visible item / chat / search result on screen by name or "first" ordinal.
+     */
+    suspend fun clickMatchingScreenItem(query: String): Boolean = withContext(Dispatchers.Main.immediate) {
+        val root = getBestApplicationRoot() ?: return@withContext false
+        val clean = query.trim().lowercase(Locale.ROOT)
+        val wantFirst = clean in listOf("first", "first result", "first one", "1", "প্রথম", "প্রথমটা")
+
+        if (wantFirst) {
+            val listNode = findNode(root) {
+                val cls = it.className?.toString()?.lowercase(Locale.ROOT).orEmpty()
+                (cls.contains("recyclerview") || cls.contains("listview")) && it.childCount > 0
+            }
+            if (listNode != null) {
+                for (i in 0 until listNode.childCount) {
+                    val child = listNode.getChild(i) ?: continue
+                    val clickable = findClickableAncestorOrSelf(child)
+                    if (clickable != null && !isSearchOrEditNode(clickable)) {
+                        if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return@withContext true
+                    }
+                }
+            }
+        }
+
+        val matchNode = findNode(root) { node ->
+            if (!node.isVisibleToUser || isSearchOrEditNode(node)) return@findNode false
+            val txt = node.text?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            (txt.isNotEmpty() && txt.contains(clean)) || (desc.isNotEmpty() && desc.contains(clean))
+        } ?: return@withContext false
+
+        val clickable = findClickableAncestorOrSelf(matchNode) ?: return@withContext false
+        clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
+    private fun resolveTargetPackageVariant(requested: String?): String? {
+        if (requested.isNullOrBlank()) return null
+        val candidates = when {
+            requested in WHATSAPP_PACKAGES -> WHATSAPP_PACKAGES
+            requested in TELEGRAM_PACKAGES -> TELEGRAM_PACKAGES
+            else -> listOf(requested)
+        }
+        return candidates.firstOrNull { pkg ->
+            packageManager.getLaunchIntentForPackage(pkg) != null
+        } ?: requested
+    }
+
+    private fun packagesBelongToSameFamily(a: String, b: String): Boolean {
+        if (a.equals(b, ignoreCase = true)) return true
+        if (a in WHATSAPP_PACKAGES && b in WHATSAPP_PACKAGES) return true
+        if (a in TELEGRAM_PACKAGES && b in TELEGRAM_PACKAGES) return true
+        return false
+    }
+
+    private fun findSearchEditText(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && isEditableNode(focused)) {
+            val meta = nodeMetaLower(focused)
+            if (meta.contains("search") || meta.contains("খুঁজ") || meta.contains("সার্চ") || meta.contains("query")) {
+                return focused
+            }
+        }
+        return findNode(root) { node ->
+            if (!node.isVisibleToUser || !isEditableNode(node)) return@findNode false
+            val meta = nodeMetaLower(node)
+            meta.contains("search") || meta.contains("ask meta ai") || meta.contains("খুঁজ") || meta.contains("সার্চ") || meta.contains("query")
+        }
+    }
+
+    private fun findSearchButtonNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val hit = findNode(root) { node ->
+            if (!node.isVisibleToUser) return@findNode false
+            val resId = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val txt = node.text?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            resId.contains("menuitem_search") ||
+                resId.contains("menu_search") ||
+                resId.endsWith(":id/search") ||
+                resId.contains("search_bar") ||
+                resId.contains("search_btn") ||
+                resId.contains("action_search") ||
+                desc == "search" ||
+                desc.contains("ask meta ai or search") ||
+                desc.contains("খুঁজুন") ||
+                desc.contains("সার্চ") ||
+                txt == "search" ||
+                txt.contains("ask meta ai or search")
+        } ?: return null
+        return findClickableAncestorOrSelf(hit) ?: hit
+    }
+
+    private fun findAnyEditableField(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        return root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { isEditableNode(it) }
+            ?: findNode(root) { it.isVisibleToUser && isEditableNode(it) }
+    }
+
+    private fun isEditableNode(node: AccessibilityNodeInfo): Boolean {
+        return node.isEditable || node.className?.toString()?.contains("EditText", ignoreCase = true) == true
+    }
+
+    private fun isSearchOrEditNode(node: AccessibilityNodeInfo): Boolean {
+        if (isEditableNode(node)) return true
+        val meta = nodeMetaLower(node)
+        return meta.contains("search_src_text") || meta.contains("menuitem_search")
+    }
+
+    private fun nodeMetaLower(node: AccessibilityNodeInfo): String {
+        val resId = node.viewIdResourceName.orEmpty()
+        val desc = node.contentDescription?.toString().orEmpty()
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString().orEmpty() else ""
+        return "$resId $desc $hint".lowercase(Locale.ROOT)
+    }
+
+    private fun findClickableAncestorOrSelf(start: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var cur: AccessibilityNodeInfo? = start
+        var hops = 0
+        while (cur != null && hops < 6) {
+            if (cur.isClickable) return cur
+            cur = cur.parent
+            hops++
+        }
+        return null
+    }
+
+    private suspend fun setNodeTextReliable(field: AccessibilityNodeInfo, text: String): Boolean {
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        val setOk = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        delay(120L)
+        field.refresh()
+        val after = field.text?.toString().orEmpty()
+        if (after == text || (setOk && text.isEmpty())) return true
+
+        // Fallback via Clipboard + ACTION_PASTE (essential for custom Telegram EditTextBoldCursor)
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (clipboard != null) {
+            clipboard.setPrimaryClip(ClipData.newPlainText("MeoInput", text))
+            if (after.isNotEmpty()) {
+                val selArgs = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, after.length)
+                }
+                field.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+            }
+            val pasteOk = field.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            if (pasteOk) return true
+        }
+        return setOk
     }
 
     fun lockScreen(): Boolean {
@@ -319,8 +629,20 @@ class AutomationService : AccessibilityService() {
         }
     }
 
+    fun performGlobalNavigation(action: Int): Boolean {
+        return runCatching { performGlobalAction(action) }.getOrDefault(false)
+    }
+
+    fun scrollActiveScreen(forward: Boolean): Boolean {
+        val root = getBestApplicationRoot() ?: return false
+        val scrollable = findNode(root) { it.isVisibleToUser && it.isScrollable } ?: return false
+        val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        return scrollable.performAction(action)
+    }
+
     fun openPackage(packageName: String, displayName: String): Boolean {
-        val intent = packageManager.getLaunchIntentForPackage(packageName) ?: return false
+        val resolvedPkg = resolveTargetPackageVariant(packageName) ?: packageName
+        val intent = packageManager.getLaunchIntentForPackage(resolvedPkg) ?: return false
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching {
             startActivity(intent)
@@ -329,8 +651,9 @@ class AutomationService : AccessibilityService() {
     }
 
     fun openWhatsAppChat(digitsOnlyNumber: String): Boolean {
+        val waPkg = resolveTargetPackageVariant("com.whatsapp") ?: "com.whatsapp"
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$digitsOnlyNumber"))
-            .setPackage("com.whatsapp")
+            .setPackage(waPkg)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
             startActivity(intent)
@@ -355,65 +678,63 @@ class AutomationService : AccessibilityService() {
     }
 
     fun readFocusedInputText(): String {
-        val root = rootInActiveWindow ?: return ""
-        val field = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf {
-            it.isEditable || it.className?.toString()?.contains("EditText", ignoreCase = true) == true
-        } ?: findNode(root) {
-            it.isEditable || it.className?.toString()?.contains("EditText", ignoreCase = true) == true
-        } ?: return ""
+        val root = getBestApplicationRoot() ?: return ""
+        val field = findComposeInputField(root) ?: findAnyEditableField(root) ?: return ""
         val txt = field.text?.toString()?.trim().orEmpty()
-        val hint = field.hintText?.toString()?.trim().orEmpty()
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) field.hintText?.toString()?.trim().orEmpty() else ""
         return if (txt.isNotEmpty() && txt != hint) txt else ""
+    }
+
+    private fun findComposeInputField(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        return findNode(root) { node ->
+            if (!node.isVisibleToUser || !isEditableNode(node)) return@findNode false
+            val meta = nodeMetaLower(node)
+            meta.contains("entry") || meta.contains("message") || meta.contains("compose") ||
+                meta.contains("type a message") || meta.contains("caption") || meta.contains("মেসেজ")
+        }
     }
 
     fun typeTextSmoothly(text: String) {
         typingJob?.cancel()
         typingJob = serviceScope.launch {
-            val root = rootInActiveWindow ?: return@launch
-            val field = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf {
-                it.isEditable || it.className?.toString()?.contains("EditText", ignoreCase = true) == true
-            } ?: findNode(root) {
-                it.isEditable || it.className?.toString()?.contains("EditText", ignoreCase = true) == true
-            } ?: return@launch
+            val root = getBestApplicationRoot() ?: return@launch
+            val field = findComposeInputField(root) ?: findAnyEditableField(root) ?: return@launch
 
+            field.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            delay(50L)
             field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+
             if (text.isEmpty()) {
-                val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
-                }
-                field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                setNodeTextReliable(field, "")
                 return@launch
             }
 
-            val step = if (text.length > 40) 3 else 1
-            var i = step
-            while (i <= text.length) {
-                val args = Bundle().apply {
-                    putCharSequence(
-                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                        text.take(minOf(i, text.length))
-                    )
+            if (text.length <= 24) {
+                val step = 2
+                var i = step
+                while (i < text.length) {
+                    val args = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text.take(i))
+                    }
+                    field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    delay(22L)
+                    i += step
                 }
-                field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                delay(28L)
-                if (i >= text.length) break
-                i += step
             }
-            val finalArgs = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-            }
-            field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, finalArgs)
+            setNodeTextReliable(field, text)
         }
     }
 
     fun clickSend(): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = getBestApplicationRoot() ?: return false
         var node = findNode(root) {
-            val resId = it.viewIdResourceName?.lowercase().orEmpty()
+            if (!it.isVisibleToUser) return@findNode false
+            val resId = it.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
             val desc = it.contentDescription?.toString()?.trim().orEmpty()
             val txt = it.text?.toString()?.trim().orEmpty()
             resId.endsWith(":id/send") ||
                 resId.endsWith(":id/send_button") ||
+                resId.contains("chat_send") ||
                 desc.equals("Send", ignoreCase = true) ||
                 txt.equals("Send", ignoreCase = true) ||
                 desc.contains("পাঠান")
@@ -436,7 +757,12 @@ class AutomationService : AccessibilityService() {
         return null
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val pkg = event?.packageName?.toString()
+        if (!isIgnoredPackage(pkg) && pkg != packageName) {
+            lastForegroundPackage = pkg.orEmpty()
+        }
+    }
 
     override fun onInterrupt() {}
 

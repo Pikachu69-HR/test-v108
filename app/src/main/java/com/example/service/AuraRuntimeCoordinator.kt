@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -10,6 +11,7 @@ import com.example.data.AssistantMode
 import com.example.data.AuraPreferencesRepository
 import com.example.data.CharacterEmotion
 import com.example.data.ControlledAppInfo
+import com.example.data.ScreenContext
 import com.example.data.VoiceProfile
 import com.example.security.AudioVoiceprintEngine
 import com.example.security.DeviceSecurityManager
@@ -29,6 +31,7 @@ data class VoiceServiceStatus(
     val recognizerAvailable: Boolean = true,
     val accessibilityConnected: Boolean = false,
     val banglaVoiceAvailable: Boolean = true,
+    val femaleVoiceSummary: String = "Female Voice Active",
     val lastError: String? = null
 )
 
@@ -59,7 +62,8 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
             updateServiceStatus {
                 it.copy(
                     isSpeaking = speaking,
-                    banglaVoiceAvailable = speakerEngine.banglaVoiceAvailable.value
+                    banglaVoiceAvailable = speakerEngine.banglaVoiceAvailable.value,
+                    femaleVoiceSummary = speakerEngine.activeFemaleVoiceSummary.value
                 )
             }
             AutomationService.instance?.updateMouthLipSync(
@@ -170,6 +174,34 @@ class AuraRuntimeCoordinator private constructor(private val appContext: Context
 
             override fun extractVisibleScreenText(): String {
                 return AutomationService.instance?.extractScreenSummary().orEmpty()
+            }
+
+            override fun extractScreenContext(): ScreenContext {
+                return AutomationService.instance?.extractScreenUnderstanding() ?: ScreenContext()
+            }
+
+            override suspend fun searchInAppOrScreen(query: String, targetPackage: String?): Boolean {
+                return AutomationService.instance?.searchInAppOrScreen(query, targetPackage) ?: false
+            }
+
+            override suspend fun clickScreenItem(query: String): Boolean {
+                return AutomationService.instance?.clickMatchingScreenItem(query) ?: false
+            }
+
+            override fun scrollScreen(forward: Boolean): Boolean {
+                return AutomationService.instance?.scrollActiveScreen(forward) ?: false
+            }
+
+            override fun goBack(): Boolean {
+                return AutomationService.instance?.performGlobalNavigation(
+                    AccessibilityService.GLOBAL_ACTION_BACK
+                ) ?: false
+            }
+
+            override fun goHome(): Boolean {
+                return AutomationService.instance?.performGlobalNavigation(
+                    AccessibilityService.GLOBAL_ACTION_HOME
+                ) ?: false
             }
 
             override fun requestPhonePasswordForApp(app: ControlledAppInfo) {

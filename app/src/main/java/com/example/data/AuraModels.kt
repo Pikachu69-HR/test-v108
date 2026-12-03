@@ -172,6 +172,18 @@ data class ContactCandidate(
     val phoneNumber: String
 )
 
+data class ScreenContext(
+    val packageName: String = "",
+    val appName: String = "",
+    val isSearchBarOpen: Boolean = false,
+    val isChatInputOpen: Boolean = false,
+    val hasScrollableList: Boolean = false,
+    val visibleItems: List<String> = emptyList()
+) {
+    val summaryText: String
+        get() = visibleItems.joinToString(". ")
+}
+
 data class ControlledAppInfo(
     val packageName: String,
     val displayName: String,

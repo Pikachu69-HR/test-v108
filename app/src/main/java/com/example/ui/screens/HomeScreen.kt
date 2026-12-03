@@ -123,16 +123,18 @@ fun HomeScreen(
     val quickChips = remember(config.wakeName) {
         val wake = config.wakeName.replaceFirstChar { it.uppercase() }
         listOf(
+            "Read screen",
+            "স্ক্রিন পড়ো",
             "Open WhatsApp",
+            "Open Telegram",
+            "Search Ali in WhatsApp",
+            "Search Ali in Telegram",
+            "হোয়াটসঅ্যাপে আলি খুঁজো",
             "Call Ali",
             "Type I will be late",
-            "Are you typing the message?",
-            "What are you typing?",
             "Sent",
             "Clear",
-            "Hey $wake",
-            "হেই মিও",
-            "Read screen"
+            "Hey $wake"
         )
     }
 
@@ -211,7 +213,7 @@ fun HomeScreen(
                                 leadingDot = true
                             )
                             Text(
-                                text = "${character.title} • ${config.voiceProfile.displayName}",
+                                text = "${character.title} • ${config.voiceProfile.displayName} (${serviceStatus.femaleVoiceSummary})",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -674,7 +676,7 @@ fun HomeScreen(
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = "Try step-by-step: Open WhatsApp • Call Ali • Type message • Sent • Clear",
+                                text = "English & বাংলা: Read screen • Search WhatsApp/Telegram • Call • Type • Sent",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

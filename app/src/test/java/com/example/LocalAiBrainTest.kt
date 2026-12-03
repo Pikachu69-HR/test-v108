@@ -1,31 +1,132 @@
 package com.example
 
 import com.example.brain.ResponseToneAnalyzer
+import com.example.brain.ScreenUnderstandingFormatter
 import com.example.brain.TextMatcher
 import com.example.data.AssistantMode
 import com.example.data.AuraCharacter
 import com.example.data.AuraConfig
 import com.example.data.BrainLanguage
 import com.example.data.CharacterEmotion
+import com.example.data.ScreenContext
 import com.example.data.VoiceProfile
 import com.example.security.AudioVoiceprintEngine
+import com.example.service.FemaleVoiceSelector
 import com.example.ui.character.CharacterAnimState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LocalAiBrainTest {
 
     @Test
-    fun `bangla and banglish fuzzy matching works`() {
+    fun `bangla and banglish fuzzy matching works without false send collisions`() {
         assertEquals("whatsapp", TextMatcher.expandBanglaAppAlias("হোয়াটসঅ্যাপ"))
+        assertEquals("telegram", TextMatcher.expandBanglaAppAlias("টেলিগ্রামে"))
         assertEquals("youtube", TextMatcher.expandBanglaAppAlias("ইউটিউব"))
         assertTrue(TextMatcher.containsBanglaScript("হোয়াটসঅ্যাপ খোলো"))
         assertFalse(TextMatcher.containsBanglaScript("open whatsapp"))
         assertTrue(TextMatcher.fuzzyMatchesKeyword("হোয়াটসঅ্যাপ খোলো", listOf("খোলো", "open")))
         assertTrue(TextMatcher.fuzzyMatchesKeyword("ফোন লক করো", listOf("লক করো", "lock")))
-        assertTrue(TextMatcher.fuzzyMatchesKeyword("read screen", listOf("read screen", "understand text")))
+        assertTrue(TextMatcher.fuzzyMatchesKeyword("রিড স্ক্রিন", listOf("read screen", "রিড স্ক্রিন", "স্ক্রিন পড়ো")))
+
+        // Word-boundary protection: substring matches inside unrelated words do not falsely collide
+        assertFalse(TextMatcher.fuzzyMatchesKeyword("unlocked phone", listOf("lock")))
+        assertFalse(TextMatcher.fuzzyMatchesKeyword("sending file", listOf("send", "sent")))
+        assertTrue(TextMatcher.fuzzyMatchesKeyword("sent", listOf("send", "sent", "send it")))
+    }
+
+    @Test
+    fun `female voice selector rejects male TTS voices and splits mixed language segments`() {
+        assertEquals(
+            FemaleVoiceSelector.GenderTag.MALE,
+            FemaleVoiceSelector.classifyGender("en-us-x-iol-local")
+        )
+        assertEquals(
+            FemaleVoiceSelector.GenderTag.MALE,
+            FemaleVoiceSelector.classifyGender("en-us-x-iom-network")
+        )
+        assertEquals(
+            FemaleVoiceSelector.GenderTag.MALE,
+            FemaleVoiceSelector.classifyGender("en-in-x-ene-local")
+        )
+        assertEquals(
+            FemaleVoiceSelector.GenderTag.FEMALE,
+            FemaleVoiceSelector.classifyGender("en-us-x-sfg-local")
+        )
+        assertEquals(
+            FemaleVoiceSelector.GenderTag.FEMALE,
+            FemaleVoiceSelector.classifyGender("bn-bd-x-ban-local")
+        )
+        assertEquals(
+            FemaleVoiceSelector.GenderTag.MALE,
+            FemaleVoiceSelector.classifyGender("bn-in-x-bnm-local")
+        )
+
+        val femaleScore = FemaleVoiceSelector.scoreVoice(
+            name = "en-us-x-sfg-local",
+            features = setOf("female"),
+            countryMatches = true,
+            isLocalOffline = true,
+            isHighQuality = true
+        )
+        val maleScore = FemaleVoiceSelector.scoreVoice(
+            name = "en-us-x-iol-local",
+            features = setOf("male"),
+            countryMatches = true,
+            isLocalOffline = true,
+            isHighQuality = true
+        )
+        assertTrue(femaleScore > maleScore)
+
+        val segments = FemaleVoiceSelector.splitBilingualSegments("স্ক্রিনে লেখা আছে: WhatsApp Ali Online")
+        assertEquals(2, segments.size)
+        assertTrue(segments[0].isBangla)
+        assertFalse(segments[1].isBangla)
+    }
+
+    @Test
+    fun `search parser handles WhatsApp and Telegram name or phone number in English and Bangla`() {
+        val waName = TextMatcher.parseSearchCommand("search ali in whatsapp", "Search Ali in WhatsApp")
+        assertNotNull(waName)
+        assertEquals("Ali", waName?.query)
+        assertEquals("com.whatsapp", waName?.targetPackage)
+
+        val tgNumber = TextMatcher.parseSearchCommand("telegram search 01712345678", "telegram search 01712345678")
+        assertNotNull(tgNumber)
+        assertEquals("01712345678", tgNumber?.query)
+        assertEquals("org.telegram.messenger", tgNumber?.targetPackage)
+
+        val bnWa = TextMatcher.parseSearchCommand("হোয়াটসঅ্যাপে আলি খুঁজো", "হোয়াটসঅ্যাপে আলি খুঁজো")
+        assertNotNull(bnWa)
+        assertEquals("আলি", bnWa?.query)
+        assertEquals("com.whatsapp", bnWa?.targetPackage)
+
+        val genericSearch = TextMatcher.parseSearchCommand("search rahim in searchbar", "Search Rahim in searchbar")
+        assertNotNull(genericSearch)
+        assertEquals("Rahim", genericSearch?.query)
+        assertEquals(null, genericSearch?.targetPackage)
+    }
+
+    @Test
+    fun `screen understanding formatter summarizes app context in English and Bangla`() {
+        val ctx = ScreenContext(
+            packageName = "com.whatsapp",
+            appName = "WhatsApp",
+            isSearchBarOpen = true,
+            visibleItems = listOf("Ali", "01712345678", "Online")
+        )
+        val enReply = ScreenUnderstandingFormatter.formatReply(ctx, "", replyInBangla = false)
+        assertTrue(enReply.contains("WhatsApp"))
+        assertTrue(enReply.contains("search bar open"))
+        assertTrue(enReply.contains("Ali"))
+
+        val bnReply = ScreenUnderstandingFormatter.formatReply(ctx, "", replyInBangla = true)
+        assertTrue(bnReply.contains("WhatsApp"))
+        assertTrue(bnReply.contains("সার্চ বার খোলা আছে"))
+        assertTrue(bnReply.contains("Ali"))
     }
 
     @Test
@@ -71,6 +172,14 @@ class LocalAiBrainTest {
         )
         assertEquals(CharacterEmotion.THINKING, thinking.emotion)
 
+        val searchHappy = ResponseToneAnalyzer.analyze(
+            intent = "SEARCH_IN_APP",
+            responseText = "Searching for Ali in WhatsApp",
+            confidence = 0.97f,
+            resultingMode = AssistantMode.AWAKE
+        )
+        assertEquals(CharacterEmotion.HAPPY, searchHappy.emotion)
+
         val listening = ResponseToneAnalyzer.analyze(
             intent = "APPEND_DRAFT",
             responseText = "খসড়া: \"হ্যালো\"",
@@ -94,30 +203,6 @@ class LocalAiBrainTest {
             resultingMode = AssistantMode.SLEEP
         )
         assertEquals(CharacterEmotion.SLEEPING, sleeping.emotion)
-
-        val callConfirm = ResponseToneAnalyzer.analyze(
-            intent = "CALL_CONFIRM",
-            responseText = "Call Ali, yes or no?",
-            confidence = 0.98f,
-            resultingMode = AssistantMode.CONFIRMING_CALL
-        )
-        assertEquals(CharacterEmotion.LISTENING, callConfirm.emotion)
-
-        val isTypingYes = ResponseToneAnalyzer.analyze(
-            intent = "ASK_IS_TYPING",
-            responseText = "Yes",
-            confidence = 0.99f,
-            resultingMode = AssistantMode.READY_TO_SEND
-        )
-        assertEquals(CharacterEmotion.HAPPY, isTypingYes.emotion)
-
-        val isTypingNo = ResponseToneAnalyzer.analyze(
-            intent = "ASK_IS_TYPING",
-            responseText = "No",
-            confidence = 0.99f,
-            resultingMode = AssistantMode.AWAKE
-        )
-        assertEquals(CharacterEmotion.IDLE_AWAKE, isTypingNo.emotion)
     }
 
     @Test

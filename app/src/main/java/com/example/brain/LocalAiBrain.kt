@@ -8,7 +8,6 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.provider.ContactsContract.CommonDataKinds.Phone
-import android.provider.Settings
 import com.example.data.AssistantMode
 import com.example.data.AuraConfig
 import com.example.data.BrainLanguage
@@ -16,6 +15,7 @@ import com.example.data.BrainLogEntry
 import com.example.data.CharacterEmotion
 import com.example.data.ContactCandidate
 import com.example.data.ControlledAppInfo
+import com.example.data.ScreenContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -60,18 +60,64 @@ interface BrainActionBridge {
     fun clickSend(): Boolean
     fun placePhoneCall(phoneNumber: String): Boolean
     fun extractVisibleScreenText(): String
+    fun extractScreenContext(): ScreenContext
+    suspend fun searchInAppOrScreen(query: String, targetPackage: String?): Boolean
+    suspend fun clickScreenItem(query: String): Boolean
+    fun scrollScreen(forward: Boolean): Boolean
+    fun goBack(): Boolean
+    fun goHome(): Boolean
     fun requestPhonePasswordForApp(app: ControlledAppInfo)
 }
 
 /**
- * Pure Bilingual Local AI Brain with step-by-step phone, WhatsApp, draft & contact call control:
- * - "Open WhatsApp" -> launches WhatsApp directly (or any installed/controlled APK)
- * - "Call Ali" -> searches contacts, handles multiple matches by name/number, confirms "Call Ali, yes or no?", and calls
- * - "Type message I will be late" / "Type I will be late" -> types into open chat box
- * - "Sent" / "Send" -> taps WhatsApp Send button and confirms "Message sent"
- * - "Are you typing the message?" -> answers "Yes" or "No"
- * - "What are you typing?" -> reads current draft aloud with TTS
- * - "Cancel" / "Clear" -> clears draft & pending prompts
+ * Formats extracted screen structure into natural, concise English or Bangla spoken understanding.
+ */
+object ScreenUnderstandingFormatter {
+    fun formatReply(ctx: ScreenContext, fallbackText: String, replyInBangla: Boolean): String {
+        val items = ctx.visibleItems.ifEmpty {
+            fallbackText.split(Regex("[.\\n]+")).map { it.trim() }.filter { it.length >= 2 }
+        }
+        val cleanPreview = items.take(18).joinToString(", ").take(360)
+        val appLabel = ctx.appName.ifBlank { "current app" }
+
+        if (cleanPreview.isBlank()) {
+            return if (replyInBangla) {
+                "মাস্টার, স্ক্রিনের লেখা পড়তে অ্যাক্সেসিবিলিটি সেবা চালু করুন।"
+            } else {
+                "Master, please enable Accessibility service so I can read and understand the screen."
+            }
+        }
+
+        return if (replyInBangla) {
+            val stateHint = when {
+                ctx.isSearchBarOpen -> "সার্চ বার খোলা আছে"
+                ctx.isChatInputOpen -> "মেসেজ বক্স খোলা আছে"
+                ctx.hasScrollableList -> "তালিকা দেখা যাচ্ছে"
+                else -> "তথ্য দেখা যাচ্ছে"
+            }
+            val appPrefix = if (ctx.appName.isNotBlank()) "আপনি এখন ${ctx.appName}-এ আছেন, $stateHint। " else ""
+            "${appPrefix}স্ক্রিনে লেখা আছে: $cleanPreview"
+        } else {
+            val stateHint = when {
+                ctx.isSearchBarOpen -> "with the search bar open"
+                ctx.isChatInputOpen -> "with a message box open"
+                ctx.hasScrollableList -> "showing a list"
+                else -> ""
+            }
+            val appPrefix = if (ctx.appName.isNotBlank()) {
+                if (stateHint.isNotEmpty()) "You are in $appLabel $stateHint. " else "You are in $appLabel. "
+            } else ""
+            "${appPrefix}On your screen I see: $cleanPreview"
+        }
+    }
+}
+
+/**
+ * Pure Bilingual Local AI Brain (English + Bangla Unicode + Banglish):
+ * - Screen reading & contextual understanding ("Read screen", "স্ক্রিন পড়ো", "What app is open?")
+ * - WhatsApp & Telegram searchbar control by contact name or phone number
+ * - Screen item tapping, scrolling, back/home navigation
+ * - Step-by-step Calls, WhatsApp chat drafting, readback, Send & Clear
  */
 class LocalAiBrain(
     private val appContext: Context,
@@ -97,34 +143,55 @@ class LocalAiBrain(
 
     private val banglishMarkers = listOf(
         "kemon", "achen", "acho", "ami", "apnar", "koro", "kholo", "ghumao",
-        "shuno", "bolo", "pathao", "batil", "shesh", "baje", "koyta", "lekha", "poro", "tala"
+        "shuno", "bolo", "pathao", "batil", "shesh", "baje", "koyta", "lekha", "poro", "tala", "khujo", "ache"
     )
 
     private val sleepKeywords = listOf(
-        "sleep", "go to sleep", "bye meo", "bye aura", "goodnight", "rest",
+        "sleep", "go to sleep", "bye meo", "bye aura", "goodnight", "rest", "স্লিপ",
         "ঘুমাও", "বন্ধ হও", "যাও", "বিদায়", "ghumao", "ghuma", "bondho koro"
     )
 
     private val lockKeywords = listOf(
-        "lock", "lock phone", "lock screen", "lock my phone",
-        "ফোন লক করো", "লক করো", "স্ক্রিন লক", "লক", "lock koro", "phone lock koro", "tala dao"
+        "lock", "lock phone", "lock screen", "lock my phone", "লক ফোন",
+        "ফোন লক করো", "লক করো", "স্ক্রিন লক", "lock koro", "phone lock koro", "tala dao"
     )
 
     private val unlockKeywords = listOf(
-        "unlock", "unlock phone", "open lock",
-        "আনলক", "ফোন আনলক করো", "খোলো ফোন", "unlock koro"
+        "unlock", "unlock phone", "open lock", "আনলক", "ফোন আনলক করো", "খোলো ফোন", "unlock koro"
     )
 
     private val readScreenKeywords = listOf(
-        "read screen", "understand screen", "understand text", "read text",
-        "what is on screen", "whats on screen", "summarize screen",
-        "স্ক্রিন পড়ো", "স্ক্রিন পড়ো", "লেখা পড়ো", "লেখা পড়ো", "লেখা বোঝো", "স্ক্রিনে কি লেখা",
-        "ekhane ki lekha", "screen poro", "lekha poro"
+        "read screen", "read the screen", "read this screen", "read my screen",
+        "understand screen", "understand this screen", "understand text", "read text",
+        "read page", "read this page", "what is on screen", "what's on screen", "whats on screen",
+        "what's on the screen", "what is on the screen", "what is written on screen",
+        "summarize screen", "scan screen", "check screen", "read aloud screen",
+        "রিড স্ক্রিন", "স্ক্রিন পড়ো", "স্ক্রিন পড়ো", "স্ক্রিন পড়", "স্ক্রিন পড়",
+        "স্ক্রিন দেখে বলো", "স্ক্রিন রিড করো", "স্ক্রিন বুঝে বলো",
+        "লেখা পড়ো", "লেখা পড়ো", "লেখা বোঝো", "পড়ে শোনাও", "পড়ে শোনাও",
+        "স্ক্রিনে কি লেখা", "স্ক্রিনে কী লেখা", "স্ক্রিনে কি আছে", "স্ক্রিনে কী আছে", "এখানে কি লেখা",
+        "ekhane ki lekha", "screen poro", "lekha poro", "ki lekha ache", "screen pore shonao"
     )
+
+    private val whatAppOpenKeywords = listOf(
+        "what app is open", "which app is open", "which app is this", "what app is this",
+        "where am i", "কোন অ্যাপ খোলা", "এটা কোন অ্যাপ", "কোন অ্যাপে আছি"
+    )
+
+    private val scrollDownKeywords = listOf("scroll down", "go down", "নিচে যাও", "নিচে নামো", "স্ক্রল ডাউন")
+    private val scrollUpKeywords = listOf("scroll up", "go up", "উপরে যাও", "উপরে ওঠো", "স্ক্রল আপ")
+    private val backKeywords = listOf("go back", "back", "পিছনে যাও", "ব্যাক করো", "গো ব্যাক", "ফিরে যাও")
+    private val homeKeywords = listOf("go home", "home screen", "হোমে যাও", "গো হোম")
+
+    private val tapPrefixes = listOf(
+        "tap ", "click ", "press ", "select ", "open chat ", "open result ",
+        "ক্লিক করো ", "ট্যাপ করো ", "ক্লিক ", "ট্যাপ ", "সিলেক্ট "
+    )
+    private val tapFirstKeywords = listOf("open first", "tap first", "click first", "open first result", "প্রথমটা খোলো", "প্রথমটা")
 
     private val openPrefixes = listOf(
         "open ", "start ", "launch ", "run ", "apk start ",
-        "খোলো ", "চালু করো ", "ওপেন ", "স্টার্ট "
+        "ওপেন ", "খোলো ", "চালু করো ", "স্টার্ট "
     )
 
     private val openSuffixes = listOf(
@@ -142,11 +209,11 @@ class LocalAiBrain(
 
     private val typePrefixes = listOf(
         "type message ", "type the message ", "type a message ", "type ",
-        "write message ", "write ", "মেসেজ লিখো ", "লিখো "
+        "write message ", "write ", "টাইপ মেসেজ ", "টাইপ ", "মেসেজ লিখো ", "লিখো "
     )
 
     private val messagePrefixes = listOf(
-        "send message to ", "message to ", "message ", "text ",
+        "send message to ", "send a message to ", "message to ", "message ", "text ",
         "মেসেজ পাঠাও ", "মেসেজ ", "বার্তা পাঠাও "
     )
 
@@ -157,7 +224,7 @@ class LocalAiBrain(
 
     private val whatAreYouTypingQueries = listOf(
         "what are you typing", "whats in the draft", "what is the draft", "read draft",
-        "read the draft", "read message", "তুমি কি লিখছ", "কি লিখছ", "ড্রাফট পড়ো"
+        "read the draft", "read what you typed", "তুমি কি লিখছ", "কি লিখছ", "ড্রাফট পড়ো"
     )
 
     private val doneKeywords = listOf(
@@ -166,17 +233,17 @@ class LocalAiBrain(
     )
 
     private val sendKeywords = listOf(
-        "send", "send it", "sent", "go ahead", "send message",
-        "পাঠাও", "সেন্ড", "পাঠিয়ে দাও", "pathao"
+        "send", "send it", "sent", "go ahead", "send now", "সেন্ড",
+        "পাঠাও", "পাঠিয়ে দাও", "pathao"
     )
 
     private val cancelKeywords = listOf(
         "cancel", "clear", "clear draft", "discard", "stop", "reset",
-        "বাতিল", "বাতিল করো", "মুছে ফেলো", "থামো", "batil"
+        "ক্যান্সেল", "ক্লিয়ার", "বাতিল", "বাতিল করো", "মুছে ফেলো", "থামো", "batil"
     )
 
-    private val yesKeywords = listOf("yes", "yeah", "yup", "sure", "ok", "okay", "confirm", "call", "do it", "হ্যাঁ", "জি", "জ্বী", "কল করো")
-    private val noKeywords = listOf("no", "nope", "cancel", "clear", "stop", "don't", "dont", "না", "বাতিল")
+    private val yesKeywords = listOf("yes", "yeah", "yup", "sure", "ok", "okay", "confirm", "call", "do it", "ইয়েস", "হ্যাঁ", "জি", "জ্বী", "কল করো")
+    private val noKeywords = listOf("no", "nope", "cancel", "clear", "stop", "don't", "dont", "নো", "না", "বাতিল")
 
     private val batteryKeywords = listOf("battery", "charge", "power", "ব্যাটারি", "চার্জ", "battery koto")
     private val timeKeywords = listOf("time", "clock", "what time", "সময়", "কয়টা বাজে", "সময়", "koyta baje")
@@ -187,6 +254,7 @@ class LocalAiBrain(
     private val wellKnownAppPackages = mapOf(
         "whatsapp" to "com.whatsapp",
         "হোয়াটসঅ্যাপ" to "com.whatsapp",
+        "হোয়াটসঅ্যাপ" to "com.whatsapp",
         "whatsapp business" to "com.whatsapp.w4b",
         "youtube" to "com.google.android.youtube",
         "ইউটিউব" to "com.google.android.youtube",
@@ -194,6 +262,7 @@ class LocalAiBrain(
         "ক্রোম" to "com.android.chrome",
         "telegram" to "org.telegram.messenger",
         "টেলিগ্রাম" to "org.telegram.messenger",
+        "tg" to "org.telegram.messenger",
         "messages" to "com.google.android.apps.messaging",
         "মেসেজ" to "com.google.android.apps.messaging",
         "facebook" to "com.facebook.katana",
@@ -325,11 +394,22 @@ class LocalAiBrain(
         brainScope.launch {
             if (hypotheses.isEmpty()) return@launch
             val config = configProvider()
-            val bestWakeMatch = hypotheses.firstOrNull {
-                hearsWakeWord(it.lowercase(Locale.ROOT), config.wakeName)
-            }
-            processSpeech(bestWakeMatch ?: hypotheses.first(), isOwnerVerified, fromConsole = false)
+            val bestMatch = hypotheses.firstOrNull { hearsWakeWord(it.lowercase(Locale.ROOT), config.wakeName) }
+                ?: hypotheses.firstOrNull { isRecognizableCommandHypothesis(it.lowercase(Locale.ROOT), config.wakeName) }
+                ?: hypotheses.first()
+            processSpeech(bestMatch, isOwnerVerified, fromConsole = false)
         }
+    }
+
+    private fun isRecognizableCommandHypothesis(normalized: String, wakeName: String): Boolean {
+        val cleaned = stripWakePhrase(normalized, wakeName).ifBlank { normalized }
+        return TextMatcher.fuzzyMatchesKeyword(cleaned, readScreenKeywords) ||
+            TextMatcher.parseSearchCommand(cleaned, cleaned) != null ||
+            extractAppTarget(cleaned) != null ||
+            extractCallTarget(cleaned) != null ||
+            extractTypePayload(cleaned, cleaned) != null ||
+            TextMatcher.fuzzyMatchesKeyword(cleaned, sendKeywords) ||
+            TextMatcher.fuzzyMatchesKeyword(cleaned, cancelKeywords)
     }
 
     suspend fun processSpeech(
@@ -346,7 +426,6 @@ class LocalAiBrain(
         val detectedLang = if (TextMatcher.containsBanglaScript(raw)) "bn-BD" else "en-US"
         val currentMode = _snapshot.value.mode
 
-        // 1. SLEEP mode: wake word required for passive mic, or auto-wake on explicit Voice Console command
         if (currentMode == AssistantMode.SLEEP) {
             val heardWake = hearsWakeWord(normalized, config.wakeName)
             if (!heardWake && !fromConsole) return@withLock
@@ -360,16 +439,7 @@ class LocalAiBrain(
                 } else {
                     "Owner voiceprint mismatch. Access locked."
                 }
-                recordAndEmit(
-                    raw = raw,
-                    lang = detectedLang,
-                    intent = "VOICEPRINT_DENIED",
-                    response = deniedMsg,
-                    confidence = 0.88f,
-                    ownerVerified = false,
-                    newMode = AssistantMode.SLEEP,
-                    emotion = CharacterEmotion.SHY_ALERT
-                )
+                recordAndEmit(raw, detectedLang, "VOICEPRINT_DENIED", deniedMsg, 0.88f, false, AssistantMode.SLEEP, CharacterEmotion.SHY_ALERT)
                 actionBridge?.showOverlay(deniedMsg, AssistantMode.SLEEP, CharacterEmotion.SHY_ALERT)
                 if (config.voiceReplyEnabled) actionBridge?.speak(deniedMsg)
                 return@withLock
@@ -389,22 +459,11 @@ class LocalAiBrain(
                 } else {
                     "Hello Master! I'm $niceName, and I'm ready for your command."
                 }
-                respond(
-                    raw = raw,
-                    lang = detectedLang,
-                    intent = "WAKE_GREETING",
-                    msg = greet,
-                    confidence = 0.99f,
-                    ownerVerified = isOwnerVerified,
-                    newMode = AssistantMode.AWAKE,
-                    emotion = CharacterEmotion.HAPPY,
-                    config = config
-                )
+                respond(raw, detectedLang, "WAKE_GREETING", greet, 0.99f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.HAPPY, config)
             }
             return@withLock
         }
 
-        // 2. Active modes: enforce owner voiceprint if enabled (console bypasses acoustic mic gate)
         if (config.requireOwnerVoice && !isOwnerVerified && !fromConsole) {
             val deniedMsg = if (replyInBangla) {
                 "শুধুমাত্র মালিকের কণ্ঠস্বর অনুমোদিত।"
@@ -507,17 +566,7 @@ class LocalAiBrain(
         } else {
             "Hello Master! I'm $niceName, and I'm ready for your command."
         }
-        respond(
-            raw = "(Manual Wake)",
-            lang = config.brainLanguage.code,
-            intent = "MANUAL_WAKE",
-            msg = greet,
-            confidence = 1f,
-            ownerVerified = true,
-            newMode = AssistantMode.AWAKE,
-            emotion = CharacterEmotion.HAPPY,
-            config = config
-        )
+        respond("(Manual Wake)", config.brainLanguage.code, "MANUAL_WAKE", greet, 1f, true, AssistantMode.AWAKE, CharacterEmotion.HAPPY, config)
     }
 
     suspend fun sleepManually() = mutex.withLock {
@@ -556,16 +605,43 @@ class LocalAiBrain(
         isOwnerVerified: Boolean
     ) {
         val cleaned = stripWakePhrase(normalized, config.wakeName).ifBlank { normalized }
-        val rawCleaned = preserveCaseAfterWake(raw, config.wakeName)
+        val rawCleaned = preserveCaseAfterWake(raw, config.wakeName).ifBlank { raw }
 
         when {
-            // 1. Draft inspection & clearing (works anytime!)
+            // 1. Draft inspection & typing queries
             matchesAnyPhrase(cleaned, areYouTypingQueries) -> {
                 handleAreYouTyping(raw, detectedLang, config, isOwnerVerified, replyInBangla)
             }
 
             matchesAnyPhrase(cleaned, whatAreYouTypingQueries) -> {
                 handleWhatAreYouTyping(raw, detectedLang, replyInBangla, config, isOwnerVerified)
+            }
+
+            // 2. Direct typing before send/call/cancel collisions
+            extractTypePayload(cleaned, rawCleaned) != null -> {
+                val payload = extractTypePayload(cleaned, rawCleaned)!!
+                handleTypeDirectMessage(payload, raw, detectedLang, replyInBangla, config, isOwnerVerified)
+            }
+
+            // 3. Read & Understand Screen (high priority so "read screen" always reads aloud!)
+            TextMatcher.fuzzyMatchesKeyword(cleaned, readScreenKeywords) -> {
+                handleUnderstandScreenText(raw, detectedLang, replyInBangla, config, isOwnerVerified)
+            }
+
+            TextMatcher.fuzzyMatchesKeyword(cleaned, whatAppOpenKeywords) -> {
+                handleWhatAppIsOpen(raw, detectedLang, replyInBangla, config, isOwnerVerified)
+            }
+
+            // 4. Searchbar in WhatsApp / Telegram / Current screen (contact name OR number)
+            TextMatcher.parseSearchCommand(cleaned, rawCleaned) != null -> {
+                val parsed = TextMatcher.parseSearchCommand(cleaned, rawCleaned)!!
+                handleSearchCommand(parsed, raw, detectedLang, replyInBangla, config, isOwnerVerified)
+            }
+
+            // 5. Guided WhatsApp chat ("send message to Ali" MUST come before standalone "send"!)
+            extractMessageTarget(cleaned) != null -> {
+                val contactQuery = extractMessageTarget(cleaned)!!
+                handleStartMessage(contactQuery, raw, detectedLang, replyInBangla, config, isOwnerVerified)
             }
 
             TextMatcher.fuzzyMatchesKeyword(cleaned, cancelKeywords) -> {
@@ -576,19 +652,63 @@ class LocalAiBrain(
                 handleSendNow(raw, detectedLang, replyInBangla, config, isOwnerVerified)
             }
 
-            // 2. Direct "Type message <text>" / "Type <text>"
-            extractTypePayload(cleaned, rawCleaned) != null -> {
-                val payload = extractTypePayload(cleaned, rawCleaned)!!
-                handleTypeDirectMessage(payload, raw, detectedLang, replyInBangla, config, isOwnerVerified)
+            // 6. Tap/Click visible search result or item, Scroll, Back, Home
+            matchesAnyPhrase(cleaned, tapFirstKeywords) -> {
+                handleClickScreenItem("first", raw, detectedLang, replyInBangla, config, isOwnerVerified)
             }
 
-            // 3. Step-by-step "Call <contact>"
+            extractTapTarget(cleaned, rawCleaned) != null -> {
+                val target = extractTapTarget(cleaned, rawCleaned)!!
+                handleClickScreenItem(target, raw, detectedLang, replyInBangla, config, isOwnerVerified)
+            }
+
+            TextMatcher.fuzzyMatchesKeyword(cleaned, scrollDownKeywords) -> {
+                val ok = actionBridge?.scrollScreen(forward = true) == true
+                val msg = if (ok) {
+                    if (replyInBangla) "নিচে স্ক্রল করেছি মাস্টার।" else "Scrolled down."
+                } else {
+                    if (replyInBangla) "স্ক্রল করার জায়গা পাইনি।" else "Nothing to scroll down on this screen."
+                }
+                respond(raw, detectedLang, "SCREEN_NAVIGATION", msg, 0.94f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.HAPPY, config)
+            }
+
+            TextMatcher.fuzzyMatchesKeyword(cleaned, scrollUpKeywords) -> {
+                val ok = actionBridge?.scrollScreen(forward = false) == true
+                val msg = if (ok) {
+                    if (replyInBangla) "উপরে স্ক্রল করেছি মাস্টার।" else "Scrolled up."
+                } else {
+                    if (replyInBangla) "উপরে স্ক্রল করার জায়গা পাইনি।" else "Nothing to scroll up on this screen."
+                }
+                respond(raw, detectedLang, "SCREEN_NAVIGATION", msg, 0.94f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.HAPPY, config)
+            }
+
+            TextMatcher.fuzzyMatchesKeyword(cleaned, backKeywords) -> {
+                val ok = actionBridge?.goBack() == true
+                val msg = if (ok) {
+                    if (replyInBangla) "পিছনে ফিরে গেছি।" else "Going back."
+                } else {
+                    if (replyInBangla) "পিছনে যেতে অ্যাক্সেসিবিলিটি চালু করুন।" else "Please enable Accessibility service to navigate back."
+                }
+                respond(raw, detectedLang, "SCREEN_NAVIGATION", msg, 0.95f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.HAPPY, config)
+            }
+
+            TextMatcher.fuzzyMatchesKeyword(cleaned, homeKeywords) -> {
+                val ok = actionBridge?.goHome() == true
+                val msg = if (ok) {
+                    if (replyInBangla) "হোম স্ক্রিনে যাচ্ছি।" else "Going to Home screen."
+                } else {
+                    if (replyInBangla) "হোমে যেতে অ্যাক্সেসিবিলিটি চালু করুন।" else "Please enable Accessibility service to go Home."
+                }
+                respond(raw, detectedLang, "SCREEN_NAVIGATION", msg, 0.95f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.HAPPY, config)
+            }
+
+            // 7. Step-by-step "Call <contact>"
             extractCallTarget(cleaned) != null -> {
                 val contactQuery = extractCallTarget(cleaned)!!
                 handleCallCommand(contactQuery, raw, detectedLang, replyInBangla, config, isOwnerVerified)
             }
 
-            // 4. Sleep
+            // 8. Sleep
             TextMatcher.fuzzyMatchesKeyword(cleaned, sleepKeywords) -> {
                 val msg = if (replyInBangla) {
                     "আচ্ছা মাস্টার, আমি ঘুমাচ্ছি। ডাকলেই আবার চলে আসব।"
@@ -598,7 +718,7 @@ class LocalAiBrain(
                 goToSleep(msg, speakGoodbye = config.voiceReplyEnabled)
             }
 
-            // 5. Chat / Identity / Screen reading / Lock
+            // 9. Chat / Identity / Lock
             TextMatcher.fuzzyMatchesKeyword(cleaned, greetingKeywords) -> {
                 val msg = if (replyInBangla) {
                     "আমি খুব ভালো আছি মাস্টার! আপনার কী সাহায্য লাগবে বলুন?"
@@ -617,10 +737,6 @@ class LocalAiBrain(
                     "My name is $niceName, Master. I am your personal offline voice companion."
                 }
                 respond(raw, detectedLang, "IDENTITY", msg, 0.98f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.HAPPY, config)
-            }
-
-            TextMatcher.fuzzyMatchesKeyword(cleaned, readScreenKeywords) -> {
-                handleUnderstandScreenText(raw, detectedLang, replyInBangla, config, isOwnerVerified)
             }
 
             TextMatcher.fuzzyMatchesKeyword(cleaned, unlockKeywords) -> {
@@ -642,16 +758,10 @@ class LocalAiBrain(
                 respond(raw, detectedLang, "LOCK_SCREEN", msg, 0.97f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.IDLE_AWAKE, config)
             }
 
-            // 6. Open Apps ("Open WhatsApp", etc.)
+            // 10. Open Apps ("Open WhatsApp", "Open Telegram", etc.)
             extractAppTarget(cleaned) != null -> {
                 val appQuery = extractAppTarget(cleaned)!!
                 handleOpenApp(appQuery, raw, detectedLang, replyInBangla, config, isOwnerVerified)
-            }
-
-            // 7. Guided WhatsApp chat ("Message Ali")
-            extractMessageTarget(cleaned) != null -> {
-                val contactQuery = extractMessageTarget(cleaned)!!
-                handleStartMessage(contactQuery, raw, detectedLang, replyInBangla, config, isOwnerVerified)
             }
 
             TextMatcher.fuzzyMatchesKeyword(cleaned, batteryKeywords) -> {
@@ -673,9 +783,9 @@ class LocalAiBrain(
 
             TextMatcher.fuzzyMatchesKeyword(cleaned, helpKeywords) -> {
                 val msg = if (replyInBangla) {
-                    "বলতে পারেন: হোয়াটসঅ্যাপ খোলো, কল আলি, লিখো আমি দেরি করব, পাঠাও, বা ক্লিয়ার।"
+                    "বলতে পারেন: স্ক্রিন পড়ো, হোয়াটসঅ্যাপে আলি খুঁজো, টেলিগ্রামে সার্চ করো, কল আলি, লিখো হ্যালো, পাঠাও।"
                 } else {
-                    "You can say: Open WhatsApp, Call Ali, Type I will be late, Sent, What are you typing?, or Clear."
+                    "You can say: Read screen, Search Ali in WhatsApp, Search Ali in Telegram, Call Ali, Type hello, Sent, or Clear."
                 }
                 respond(raw, detectedLang, "HELP", msg, 0.95f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.THINKING, config)
             }
@@ -686,14 +796,101 @@ class LocalAiBrain(
                     handleOpenApp(cleaned, raw, detectedLang, replyInBangla, config, isOwnerVerified)
                 } else {
                     val msg = if (replyInBangla) {
-                        "মাস্টার, আমি কথাটি ঠিক বুঝতে পারিনি: \"$raw\"।"
+                        "মাস্টার, আমি কথাটি ঠিক বুঝতে পারিনি: \"$raw\"। 'সাহায্য' বলে কমান্ড দেখতে পারেন।"
                     } else {
-                        "Master, I didn't quite catch that: \"$raw\"."
+                        "Master, I didn't quite catch that: \"$raw\". Say 'Help' to hear commands."
                     }
                     respond(raw, detectedLang, "UNKNOWN", msg, 0.35f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.THINKING, config)
                 }
             }
         }
+    }
+
+    private suspend fun handleSearchCommand(
+        parsed: SearchCommandParsed,
+        raw: String,
+        detectedLang: String,
+        replyInBangla: Boolean,
+        config: AuraConfig,
+        isOwnerVerified: Boolean
+    ) {
+        val screenCtx = actionBridge?.extractScreenContext() ?: ScreenContext()
+        val effectiveTargetPkg = parsed.targetPackage ?: when (screenCtx.packageName) {
+            "com.whatsapp", "com.whatsapp.w4b" -> screenCtx.packageName
+            "org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram" -> screenCtx.packageName
+            else -> null
+        }
+
+        val searchedOnScreen = actionBridge?.searchInAppOrScreen(parsed.query, effectiveTargetPkg) == true
+        if (searchedOnScreen) {
+            val targetName = when (effectiveTargetPkg) {
+                "com.whatsapp", "com.whatsapp.w4b" -> if (replyInBangla) "হোয়াটসঅ্যাপে" else "in WhatsApp"
+                "org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram" ->
+                    if (replyInBangla) "টেলিগ্রামে" else "in Telegram"
+                else -> if (replyInBangla) "সার্চবারে" else "in the search bar"
+            }
+            val msg = if (replyInBangla) {
+                "$targetName '${parsed.query}' খুঁজে দিচ্ছি। প্রথম ফলাফল খুলতে 'প্রথমটা খোলো' বলুন।"
+            } else {
+                "Searching for '${parsed.query}' $targetName. Say 'open first' to open the top result."
+            }
+            respond(raw, detectedLang, "SEARCH_IN_APP", msg, 0.97f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.HAPPY, config)
+            return
+        }
+
+        // Fallback: if no Accessibility search bar was reachable (e.g. Accessibility off or inside Meo), search Contacts!
+        val contactMatches = withContext(Dispatchers.IO) { findAllMatchingContacts(parsed.query) }
+        if (contactMatches.isNotEmpty()) {
+            val top = contactMatches.first()
+            currentPendingCall = top
+            currentCallCandidates = if (contactMatches.size > 1) contactMatches.take(5) else emptyList()
+            val msg = if (replyInBangla) {
+                "কন্ট্যাক্টে ${top.displayName} (${top.phoneNumber}) পেয়েছি। হোয়াটসঅ্যাপ বা টেলিগ্রামে খুঁজতে অ্যাক্সেসিবিলিটি চালু করুন, অথবা কল করতে 'হ্যাঁ' বলুন।"
+            } else {
+                "Found contact ${top.displayName} (${top.phoneNumber}). Enable Accessibility to search inside WhatsApp or Telegram, or say 'yes' to call."
+            }
+            respond(raw, detectedLang, "SEARCH_IN_APP", msg, 0.88f, isOwnerVerified, AssistantMode.CONFIRMING_CALL, CharacterEmotion.THINKING, config)
+        } else {
+            val msg = if (replyInBangla) {
+                "'${parsed.query}' খুঁজতে পারিনি। হোয়াটসঅ্যাপ বা টেলিগ্রাম সার্চের জন্য অ্যাক্সেসিবিলিটি সেবা চালু আছে কিনা দেখুন।"
+            } else {
+                "Couldn't access the search bar for '${parsed.query}'. Make sure Accessibility service is enabled for Meo."
+            }
+            respond(raw, detectedLang, "SEARCH_NOT_FOUND", msg, 0.72f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.THINKING, config)
+        }
+    }
+
+    private suspend fun handleClickScreenItem(
+        query: String,
+        raw: String,
+        detectedLang: String,
+        replyInBangla: Boolean,
+        config: AuraConfig,
+        isOwnerVerified: Boolean
+    ) {
+        val clicked = actionBridge?.clickScreenItem(query) == true
+        val msg = if (clicked) {
+            if (replyInBangla) "'$query' খুলে দিয়েছি মাস্টার।" else "Opened '$query'."
+        } else {
+            if (replyInBangla) "স্ক্রিনে '$query' খুঁজে পাইনি।" else "I couldn't find '$query' on the screen."
+        }
+        respond(raw, detectedLang, "CLICK_SCREEN_ITEM", msg, if (clicked) 0.95f else 0.70f, isOwnerVerified, AssistantMode.AWAKE, if (clicked) CharacterEmotion.HAPPY else CharacterEmotion.THINKING, config)
+    }
+
+    private fun handleWhatAppIsOpen(
+        raw: String,
+        detectedLang: String,
+        replyInBangla: Boolean,
+        config: AuraConfig,
+        isOwnerVerified: Boolean
+    ) {
+        val ctx = actionBridge?.extractScreenContext() ?: ScreenContext()
+        val msg = if (ctx.appName.isNotBlank()) {
+            if (replyInBangla) "এখন স্ক্রিনে ${ctx.appName} খোলা আছে।" else "You currently have ${ctx.appName} open."
+        } else {
+            if (replyInBangla) "কোন অ্যাপ খোলা আছে বুঝতে অ্যাক্সেসিবিলিটি চালু করুন।" else "Enable Accessibility service so I can detect the active app."
+        }
+        respond(raw, detectedLang, "APP_CONTEXT_INFO", msg, 0.94f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.THINKING, config)
     }
 
     private suspend fun handleCallCommand(
@@ -913,9 +1110,9 @@ class LocalAiBrain(
             respond(raw, detectedLang, "SEND_MESSAGE", msg, 0.99f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.HAPPY, config)
         } else {
             val msg = if (replyInBangla) {
-                "সেন্ড বোতাম খুঁজে পাইনি। হোয়াটসঅ্যাপ চ্যাট ও অ্যাক্সেসিবিলিটি চালু আছে কিনা দেখুন।"
+                "সেন্ড বোতাম খুঁজে পাইনি। হোয়াটসঅ্যাপ বা টেলিগ্রাম চ্যাট ও অ্যাক্সেসিবিলিটি চালু আছে কিনা দেখুন।"
             } else {
-                "I couldn't find the Send button. Make sure the WhatsApp chat and Accessibility service are active."
+                "I couldn't find the Send button. Make sure the chat and Accessibility service are active."
             }
             respond(raw, detectedLang, "SEND_BUTTON_NOT_FOUND", msg, 0.72f, isOwnerVerified, _snapshot.value.mode, CharacterEmotion.THINKING, config)
         }
@@ -955,23 +1152,22 @@ class LocalAiBrain(
         config: AuraConfig,
         isOwnerVerified: Boolean
     ) {
-        val extracted = actionBridge?.extractVisibleScreenText()?.trim().orEmpty()
-        if (extracted.isEmpty()) {
-            val msg = if (replyInBangla) {
-                "মাস্টার, স্ক্রিনের লেখা পড়তে অ্যাক্সেসিবিলিটি সেবা চালু করুন।"
-            } else {
-                "Master, please enable Accessibility service so I can read the screen."
-            }
+        val screenCtx = actionBridge?.extractScreenContext() ?: ScreenContext()
+        val fallbackRaw = if (screenCtx.visibleItems.isEmpty()) {
+            actionBridge?.extractVisibleScreenText()?.trim().orEmpty()
+        } else {
+            screenCtx.summaryText
+        }
+
+        val fullCaptured = fallbackRaw.ifBlank { screenCtx.summaryText }
+        if (fullCaptured.isEmpty()) {
+            val msg = ScreenUnderstandingFormatter.formatReply(screenCtx, fallbackRaw, replyInBangla)
             respond(raw, detectedLang, "UNDERSTAND_SCREEN_EMPTY", msg, 0.85f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.THINKING, config)
             return
         }
-        val cleanPreview = extracted.take(240)
-        _snapshot.value = _snapshot.value.copy(lastUnderstoodScreenText = extracted)
-        val msg = if (replyInBangla) {
-            "স্ক্রিনে লেখা আছে: $cleanPreview"
-        } else {
-            "Here is what I see on your screen: $cleanPreview"
-        }
+
+        _snapshot.value = _snapshot.value.copy(lastUnderstoodScreenText = fullCaptured)
+        val msg = ScreenUnderstandingFormatter.formatReply(screenCtx, fallbackRaw, replyInBangla)
         respond(raw, detectedLang, "UNDERSTAND_SCREEN_TEXT", msg, 0.96f, isOwnerVerified, AssistantMode.AWAKE, CharacterEmotion.THINKING, config)
     }
 
@@ -983,7 +1179,6 @@ class LocalAiBrain(
         config: AuraConfig,
         isOwnerVerified: Boolean
     ) {
-        // 1. Check controlled app list first (respecting password lock)
         val controlledMatch = findBestControlledApp(spokenApp, config.controlledApps)
         if (controlledMatch != null && controlledMatch.second <= 2) {
             val targetApp = controlledMatch.first
@@ -1010,7 +1205,6 @@ class LocalAiBrain(
             return
         }
 
-        // 2. Fallback: find installed app directly by well-known package or Launcher query!
         val installedMatch = findInstalledLaunchableApp(spokenApp)
         if (installedMatch != null) {
             val (pkg, label) = installedMatch
@@ -1130,7 +1324,7 @@ class LocalAiBrain(
         config: AuraConfig,
         isOwnerVerified: Boolean
     ) {
-        val rawCleaned = preserveCaseAfterWake(raw, config.wakeName)
+        val rawCleaned = preserveCaseAfterWake(raw, config.wakeName).ifBlank { raw }
         when {
             matchesAnyPhrase(normalized, areYouTypingQueries) -> {
                 handleAreYouTyping(raw, detectedLang, config, isOwnerVerified, replyInBangla)
@@ -1193,7 +1387,7 @@ class LocalAiBrain(
         config: AuraConfig,
         isOwnerVerified: Boolean
     ) {
-        val rawCleaned = preserveCaseAfterWake(raw, config.wakeName)
+        val rawCleaned = preserveCaseAfterWake(raw, config.wakeName).ifBlank { raw }
         when {
             matchesAnyPhrase(normalized, areYouTypingQueries) -> {
                 handleAreYouTyping(raw, detectedLang, config, isOwnerVerified, replyInBangla)
@@ -1397,6 +1591,21 @@ class LocalAiBrain(
         return null
     }
 
+    private fun extractTapTarget(cleanedLower: String, rawPreserved: String): String? {
+        for (prefix in tapPrefixes) {
+            if (cleanedLower.startsWith(prefix)) {
+                val idx = rawPreserved.lowercase(Locale.ROOT).indexOf(prefix)
+                val target = if (idx >= 0) {
+                    rawPreserved.substring(idx + prefix.length).trim()
+                } else {
+                    cleanedLower.removePrefix(prefix).trim()
+                }
+                if (target.isNotEmpty()) return target
+            }
+        }
+        return null
+    }
+
     private fun extractCallTarget(cleaned: String): String? {
         for (prefix in callPrefixes) {
             if (cleaned.startsWith(prefix)) {
@@ -1472,7 +1681,6 @@ class LocalAiBrain(
             if (idx != null && idx in candidates.indices) return candidates[idx]
         }
 
-        // Match by phone digits if user spoke numbers
         val spokenDigits = normalized.filter { it.isDigit() }
         if (spokenDigits.length >= 3) {
             val byDigits = candidates.firstOrNull { c ->
@@ -1482,7 +1690,6 @@ class LocalAiBrain(
             if (byDigits != null) return byDigits
         }
 
-        // Match by name / fuzzy name
         val queryNorm = TextMatcher.normalizeLatinOrBangla(normalized)
         val directName = candidates.firstOrNull {
             val cn = TextMatcher.normalizeLatinOrBangla(it.displayName)

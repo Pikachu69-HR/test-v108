@@ -6,12 +6,17 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
+import android.media.AudioRecordingConfiguration
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -30,8 +35,9 @@ import kotlinx.coroutines.launch
 
 /**
  * Always-on Foreground Voice Service for Meo (Aura).
- * Starts in SLEEP mode and listens continuously for the owner's wake word ("Meo" / "মিও").
- * Keeps SpeechRecognizer resilient across bilingual (bn-BD / en-US) cycles and pauses cleanly during TTS speech.
+ * - Starts in SLEEP mode and listens continuously for the owner's wake word ("Meo" / "মিও").
+ * - Automatically yields the microphone cleanly during calls, WhatsApp/Telegram voice notes,
+ *   or searchbar voice input so there are zero mic conflicts, then resumes automatically.
  */
 class VoiceService : Service() {
 
@@ -43,6 +49,7 @@ class VoiceService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var coordinator: AuraRuntimeCoordinator
+    private lateinit var audioManager: AudioManager
     private var speechRecognizer: SpeechRecognizer? = null
     private var tickerJob: Job? = null
     private var restartJob: Job? = null
@@ -50,20 +57,58 @@ class VoiceService : Service() {
     private var bilingualAlternator: Boolean = false
     private var fallbackDisableOffline: Boolean = false
     private var isPausedForTts: Boolean = false
+    private var isYieldedToExternalMic: Boolean = false
+    private var isRecognizerBusyListening: Boolean = false
+    private var audioErrorStreak: Int = 0
+
+    private val recordingCallback: AudioManager.AudioRecordingCallback? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            object : AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+                    serviceScope.launch {
+                        val activeCount = configs?.size ?: 0
+                        if (isYieldedToExternalMic && activeCount == 0 && !isInPhoneOrVoipCall()) {
+                            isYieldedToExternalMic = false
+                            audioErrorStreak = 0
+                            coordinator.updateServiceStatus { it.copy(lastError = null) }
+                            if (!isPausedForTts) {
+                                scheduleRecognizerRebuildAndRestart(delayMs = 450L)
+                            }
+                        }
+                    }
+                }
+            }
+        } else null
 
     override fun onCreate() {
         super.onCreate()
         coordinator = AuraRuntimeCoordinator.getInstance(applicationContext)
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            recordingCallback?.let { cb ->
+                runCatching {
+                    audioManager.registerAudioRecordingCallback(
+                        cb,
+                        Handler(Looper.getMainLooper())
+                    )
+                }
+            }
+        }
+
         coordinator.onTtsSpeechStateChanged = { speaking ->
             serviceScope.launch {
                 if (speaking) {
                     isPausedForTts = true
+                    isRecognizerBusyListening = false
                     restartJob?.cancel()
                     runCatching { speechRecognizer?.cancel() }
                     coordinator.updateServiceStatus { it.copy(isListening = false, micLevel = 0f) }
                 } else if (isPausedForTts) {
                     isPausedForTts = false
-                    scheduleListeningRestart(delayMs = 340L)
+                    if (!isYieldedToExternalMic) {
+                        scheduleListeningRestart(delayMs = 380L)
+                    }
                 }
             }
         }
@@ -83,6 +128,8 @@ class VoiceService : Service() {
         val config = coordinator.repository.configFlow.value
         fallbackDisableOffline = !config.preferOfflineSpeechPack
         activeLocaleTag = resolveLocaleForConfig(config.brainLanguage)
+        isYieldedToExternalMic = false
+        audioErrorStreak = 0
 
         val hasMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val recognizerAvailable = SpeechRecognizer.isRecognitionAvailable(this)
@@ -93,6 +140,7 @@ class VoiceService : Service() {
                 activeLocaleTag = activeLocaleTag,
                 recognizerAvailable = recognizerAvailable,
                 banglaVoiceAvailable = coordinator.speakerEngine.banglaVoiceAvailable.value,
+                femaleVoiceSummary = coordinator.speakerEngine.activeFemaleVoiceSummary.value,
                 lastError = if (!hasMic) "Microphone permission required" else null
             )
         }
@@ -106,6 +154,7 @@ class VoiceService : Service() {
                 while (isActive) {
                     delay(1000L)
                     coordinator.brain.tickInactivity()
+                    checkExternalAudioRecovery()
                 }
             }
         }
@@ -127,6 +176,51 @@ class VoiceService : Service() {
         }
 
         return START_STICKY
+    }
+
+    private fun checkExternalAudioRecovery() {
+        val inCall = isInPhoneOrVoipCall()
+        if (inCall && !isYieldedToExternalMic) {
+            serviceScope.launch { yieldMicToExternalApp("Mic paused during active call") }
+            return
+        }
+        if (isYieldedToExternalMic && !inCall && !isExternalRecordingActive()) {
+            serviceScope.launch {
+                isYieldedToExternalMic = false
+                audioErrorStreak = 0
+                coordinator.updateServiceStatus { it.copy(lastError = null) }
+                if (!isPausedForTts) {
+                    scheduleRecognizerRebuildAndRestart(delayMs = 450L)
+                }
+            }
+        }
+    }
+
+    private fun yieldMicToExternalApp(reason: String) {
+        isYieldedToExternalMic = true
+        isRecognizerBusyListening = false
+        restartJob?.cancel()
+        runCatching {
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        }
+        speechRecognizer = null
+        coordinator.updateServiceStatus {
+            it.copy(isListening = false, micLevel = 0f, lastError = reason)
+        }
+    }
+
+    private fun isInPhoneOrVoipCall(): Boolean {
+        val mode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+        return mode == AudioManager.MODE_IN_CALL ||
+            mode == AudioManager.MODE_IN_COMMUNICATION ||
+            mode == AudioManager.MODE_RINGTONE
+    }
+
+    private fun isExternalRecordingActive(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        if (isRecognizerBusyListening) return false
+        return runCatching { audioManager.activeRecordingConfigurations.isNotEmpty() }.getOrDefault(false)
     }
 
     private fun resolveLocaleForConfig(lang: BrainLanguage): String {
@@ -186,7 +280,7 @@ class VoiceService : Service() {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("$wakePretty listening • $langTagLabel")
-                .setContentText("Sleeping until you say '${config.wakeName}' (${config.voiceProfile.displayName})")
+                .setContentText("Female Voice Active • Say '${config.wakeName}' to wake")
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setContentIntent(openAppIntent)
                 .addAction(
@@ -214,6 +308,9 @@ class VoiceService : Service() {
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
+                    isRecognizerBusyListening = true
+                    isYieldedToExternalMic = false
+                    audioErrorStreak = 0
                     coordinator.updateServiceStatus {
                         it.copy(isListening = true, lastError = null)
                     }
@@ -229,10 +326,12 @@ class VoiceService : Service() {
                 override fun onBufferReceived(buffer: ByteArray?) {}
 
                 override fun onEndOfSpeech() {
+                    isRecognizerBusyListening = false
                     coordinator.updateServiceStatus { it.copy(isListening = false, micLevel = 0f) }
                 }
 
                 override fun onError(error: Int) {
+                    isRecognizerBusyListening = false
                     coordinator.updateServiceStatus { it.copy(isListening = false, micLevel = 0f) }
                     if (isPausedForTts) return
 
@@ -244,23 +343,35 @@ class VoiceService : Service() {
                         SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
                         SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
                             fallbackDisableOffline = true
-                            scheduleListeningRestart(delayMs = 350L)
+                            scheduleListeningRestart(delayMs = 450L)
                         }
 
+                        SpeechRecognizer.ERROR_AUDIO,
                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
-                        SpeechRecognizer.ERROR_CLIENT,
-                        SpeechRecognizer.ERROR_AUDIO -> {
-                            scheduleRecognizerRebuildAndRestart(delayMs = 700L)
+                        SpeechRecognizer.ERROR_CLIENT -> {
+                            audioErrorStreak++
+                            if (isInPhoneOrVoipCall() || isExternalRecordingActive()) {
+                                yieldMicToExternalApp("Mic yielded to active app/call")
+                                return
+                            }
+                            if (audioErrorStreak >= 3) {
+                                // Yield mic cleanly so WhatsApp/Telegram/Keyboard mic can operate smoothly
+                                yieldMicToExternalApp("Mic paused briefly (another app may hold mic)")
+                            } else {
+                                val backoffMs = 1300L * audioErrorStreak
+                                scheduleRecognizerRebuildAndRestart(delayMs = backoffMs)
+                            }
                         }
 
                         SpeechRecognizer.ERROR_NO_MATCH,
                         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                            audioErrorStreak = 0
                             if (config.brainLanguage == BrainLanguage.BILINGUAL) {
                                 bilingualAlternator = !bilingualAlternator
                                 activeLocaleTag = if (bilingualAlternator) "bn-BD" else "en-US"
                                 coordinator.updateServiceStatus { it.copy(activeLocaleTag = activeLocaleTag) }
                             }
-                            scheduleListeningRestart(delayMs = 220L)
+                            scheduleListeningRestart(delayMs = 260L)
                         }
 
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
@@ -269,19 +380,21 @@ class VoiceService : Service() {
                             }
                         }
 
-                        else -> scheduleListeningRestart(delayMs = 450L)
+                        else -> scheduleListeningRestart(delayMs = 600L)
                     }
                 }
 
                 override fun onResults(results: Bundle?) {
+                    isRecognizerBusyListening = false
+                    audioErrorStreak = 0
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                     val best = matches.firstOrNull()?.trim().orEmpty()
                     if (best.isNotEmpty()) {
                         coordinator.updateServiceStatus { it.copy(partialTranscript = best) }
                         handleRecognizedHypotheses(matches)
                     }
-                    if (!isPausedForTts) {
-                        scheduleListeningRestart(delayMs = 220L)
+                    if (!isPausedForTts && !isYieldedToExternalMic) {
+                        scheduleListeningRestart(delayMs = 240L)
                     }
                 }
 
@@ -318,7 +431,12 @@ class VoiceService : Service() {
     }
 
     private fun startListeningCycle() {
-        if (isPausedForTts) return
+        if (isPausedForTts || isYieldedToExternalMic) return
+        if (isInPhoneOrVoipCall() || isExternalRecordingActive()) {
+            yieldMicToExternalApp("Mic yielded to active app/call")
+            return
+        }
+
         val recognizer = speechRecognizer ?: run {
             initSpeechRecognizer()
             speechRecognizer
@@ -326,6 +444,7 @@ class VoiceService : Service() {
 
         val config = coordinator.repository.configFlow.value
         activeLocaleTag = resolveLocaleForConfig(config.brainLanguage)
+        if (!config.preferOfflineSpeechPack) fallbackDisableOffline = true
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -333,8 +452,8 @@ class VoiceService : Service() {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, activeLocaleTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
             if (config.preferOfflineSpeechPack && !fallbackDisableOffline) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
@@ -342,10 +461,11 @@ class VoiceService : Service() {
         runCatching {
             recognizer.startListening(intent)
         }.onFailure { err ->
+            isRecognizerBusyListening = false
             coordinator.updateServiceStatus {
                 it.copy(isListening = false, lastError = err.message)
             }
-            scheduleRecognizerRebuildAndRestart(delayMs = 800L)
+            scheduleRecognizerRebuildAndRestart(delayMs = 1200L)
         }
     }
 
@@ -353,7 +473,7 @@ class VoiceService : Service() {
         restartJob?.cancel()
         restartJob = serviceScope.launch {
             delay(delayMs)
-            if (isActive && !isPausedForTts &&
+            if (isActive && !isPausedForTts && !isYieldedToExternalMic &&
                 checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             ) {
                 startListeningCycle()
@@ -365,7 +485,7 @@ class VoiceService : Service() {
         restartJob?.cancel()
         restartJob = serviceScope.launch {
             delay(delayMs)
-            if (isActive && !isPausedForTts &&
+            if (isActive && !isPausedForTts && !isYieldedToExternalMic &&
                 checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             ) {
                 initSpeechRecognizer()
@@ -376,6 +496,11 @@ class VoiceService : Service() {
 
     override fun onDestroy() {
         coordinator.onTtsSpeechStateChanged = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            recordingCallback?.let { cb ->
+                runCatching { audioManager.unregisterAudioRecordingCallback(cb) }
+            }
+        }
         restartJob?.cancel()
         tickerJob?.cancel()
         runCatching {
