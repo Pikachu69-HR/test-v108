@@ -148,15 +148,25 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
     }
 
     LaunchedEffect(Unit) {
-        val perms = buildList {
-            add(Manifest.permission.RECORD_AUDIO)
-            add(Manifest.permission.READ_CONTACTS)
-            add(Manifest.permission.CALL_PHONE)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val missing = buildList {
+            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.READ_CONTACTS)
+            }
+            if (context.checkSelfPermission(Manifest.permission.CALL_PHONE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.CALL_PHONE)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
-        }.toTypedArray()
-        permissionLauncher.launch(perms)
+        }
+        if (missing.isNotEmpty()) {
+            runCatching { permissionLauncher.launch(missing.toTypedArray()) }
+        }
     }
 
     val apkPickerLauncher = rememberLauncherForActivityResult(
@@ -210,7 +220,8 @@ private fun MeoAppRoot(viewModel: AuraViewModel) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
         }.toTypedArray()
-        permissionLauncher.launch(perms)
+        runCatching { permissionLauncher.launch(perms) }
+        Unit
     }
 
     val triggerOneTimeFingerprintOrPassword = {
